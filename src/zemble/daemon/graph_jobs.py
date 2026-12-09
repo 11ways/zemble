@@ -99,9 +99,15 @@ def _log_finished(root: str, state: dict[str, Any], elapsed: float) -> None:
             f"; first pass published after {stats['published_seconds']:.1f} s, "
             f"{stats.get('restored_files', 0)} re-resolved file(s) left to the base unchanged"
         )
+    kept = ""
+    if stats.get("kept_files"):
+        kept = (
+            f"; {stats['kept_files']} re-resolved file(s) kept their stored edges, "
+            f"{stats.get('rewritten_edges', 0)} row(s) of them rewritten"
+        )
     logger.info(
         "graph refresh of %s finished in %.1f s (worker %.1f s, peak %.0f MiB): %d of %d file(s) re-extracted, "
-        "%d re-resolved, %d removed%s%s",
+        "%d re-resolved, %d removed%s%s%s",
         _subject(root, state),
         elapsed,
         state.get("build_seconds", 0.0),
@@ -112,6 +118,7 @@ def _log_finished(root: str, state: dict[str, Any], elapsed: float) -> None:
         stats.get("removed_files", 0),
         ", then compacted" if stats.get("compacted") else "",
         second,
+        kept,
     )
 
 

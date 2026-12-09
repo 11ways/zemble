@@ -214,6 +214,9 @@ class GraphStats:
     compacted: bool = False
     #: Re-resolved files a lane's overlay left to its base, because they came out exactly as the base's.
     restored_files: int = 0
+    #: Re-resolved files whose stored edge rows stayed where they were, and how many of those rows were rewritten.
+    kept_files: int = 0
+    rewritten_edges: int = 0
     #: Seconds until a lane's overlay answered with the lane's own files, before its dependents were re-resolved.
     published_seconds: float | None = None
     #: Names a lane overlay's first pass moved, which its second pass re-resolves the writers of.
@@ -238,6 +241,8 @@ class GraphStats:
             "rebuilt_from_corruption": self.rebuilt_from_corruption,
             "compacted": self.compacted,
             "restored_files": self.restored_files,
+            "kept_files": self.kept_files,
+            "rewritten_edges": self.rewritten_edges,
             "published_seconds": None if self.published_seconds is None else round(self.published_seconds, 3),
             "owed_names": self.owed_names,
         }
@@ -1313,6 +1318,11 @@ _EDGE_COLUMNS = (
 )
 _EDGE_COLUMNS_SQL = ", ".join(_EDGE_COLUMNS)
 _EDGE_PLACEHOLDERS = ",".join("?" * len(_EDGE_COLUMNS))
+#: The edge columns an `edge_rows` index covers; a stored row that differs in none of them is rewritten
+#: without touching an index.
+_KEYED_EDGE_COLUMNS = frozenset({"src_id", "dst_id", "dst_name", "kind", "file_path"})
+_KEYED_POSITIONS = tuple(index for index, column in enumerate(_EDGE_COLUMNS) if column in _KEYED_EDGE_COLUMNS)
+_FILE_POSITION = _EDGE_COLUMNS.index("file_path")
 
 
 def _edge_row(edge: Edge) -> tuple:
@@ -2171,8 +2181,9 @@ def _scratch(connection: sqlite3.Connection) -> Iterator[None]:
     """Attach a disposable database holding the edges a build has extracted and resolved so far.
 
     Resolution needs every changed file's symbols in the store before the first edge resolves,
-    and the store must not hold a re-resolved file's edges while it does (`SqliteLookup` reads
-    the stored hierarchy). Both halves of that wait here, on disk, instead of in memory.
+    and the store must not show a re-resolved file's supertype edges while it does (`SqliteLookup`
+    reads the stored hierarchy). Both halves of that wait here, on disk, instead of in memory.
+    `changed` holds the stored rows a build rewrites where they are (`_keep_in_place`).
 
     sqlite attaches and detaches only outside a transaction, so this is entered before the
     build's first write and commits the build when it leaves: a refresh stays one transaction,
@@ -2188,6 +2199,7 @@ def _scratch(connection: sqlite3.Connection) -> Iterator[None]:
         for table in ("pending", "resolved"):
             connection.execute(f"CREATE TABLE scratch.{table} AS SELECT * FROM main.edges WHERE 0")  # noqa: S608
         connection.execute("CREATE INDEX scratch.pending_file ON pending (file_path)")
+        connection.execute("CREATE TABLE scratch.changed AS SELECT 0 AS target, 0 AS keyed, * FROM main.edges WHERE 0")
         yield
     except BaseException:
         connection.rollback()
@@ -2237,14 +2249,21 @@ def _staged(connection: sqlite3.Connection, paths: Sequence[str], *, hierarchy: 
 
 
 def _unstage(
-    connection: sqlite3.Connection, paths: Sequence[str], *, lazy: set[str] | frozenset[str] = frozenset()
+    connection: sqlite3.Connection,
+    paths: Sequence[str],
+    *,
+    lazy: set[str] | frozenset[str] = frozenset(),
+    in_place: bool = False,
 ) -> None:
     """Move the stored extracted edges of files about to be re-resolved into the scratch table.
 
     Derived edges are left behind and deleted: they are recomputed from the resolved ones.
 
-    :param lazy: Files whose other edges `_base_members` reads from the base a batch at a time; only
-        their supertype edges are staged here, since every batch resolves against the whole hierarchy.
+    :param lazy: Files whose other edges are read from where they are stored a batch at a time (`_base_members`,
+        `_stored_members`); only their supertype edges are staged here, since every batch resolves against the
+        whole hierarchy.
+    :param in_place: Whether the lazy files' rows stay in the store this build writes, with only their supertype
+        edges hidden from resolution, for `_keep_in_place` to rewrite the ones that come out different.
     """
     derived = ",".join("?" * len(_DERIVED_KINDS))
     hierarchy = ",".join("?" * len(HIERARCHY_KINDS))
@@ -2261,7 +2280,142 @@ def _unstage(
                 f"WHERE file_path IN ({placeholders}) AND kind {kinds}",
                 [*chunk, *values],
             )
-    _delete_edges(connection, paths)
+    if in_place:
+        _delete_edges(connection, eager)
+        _hide_supertypes(connection, supertypes_only)
+    else:
+        _delete_edges(connection, paths)
+
+
+def _hide_supertypes(connection: sqlite3.Connection, paths: Sequence[str]) -> None:
+    """Blank the destinations of the stored supertype edges of files re-resolved in place.
+
+    The one thing resolution reads of a stored edge is a supertype's destination (`SqliteLookup.supertype_ids`),
+    so this hides a re-resolved file's old hierarchy as deleting its edges would, and keeps the rows.
+    """
+    kinds = ",".join("?" * len(HIERARCHY_KINDS))
+    for chunk in _chunks(paths):
+        placeholders = ",".join("?" * len(chunk))
+        connection.execute(
+            f"UPDATE main.edge_rows SET dst = NULL WHERE dst IS NOT NULL AND kind IN ({kinds}) "  # noqa: S608
+            f"AND file IN (SELECT key FROM main.refs WHERE text IN ({placeholders}))",
+            [*HIERARCHY_KINDS, *chunk],
+        )
+
+
+def _stored_edges(connection: sqlite3.Connection, paths: Sequence[str]) -> dict[str, list[sqlite3.Row]]:
+    """Read the edge rows the store holds for some files, each with its rowid as `target`, in table order.
+
+    AIDEV-NOTE: ordered here, per file, and not by sqlite: its sorter spilled a batch's rows into a temp file,
+    118 MB of writes for one refresh of a 2,300-file project.
+    """
+    found: dict[str, list[sqlite3.Row]] = {path: [] for path in paths}
+    for chunk in _chunks(paths):
+        placeholders = ",".join("?" * len(chunk))
+        query = (
+            "SELECT e.rowid AS target, s.text AS src_id, d.text AS dst_id, e.dst_name, e.kind, e.line, "  # noqa: S608
+            "e.resolution, e.candidate_count, e.arity, e.receiver, e.receiver_type, e.is_new, f.text AS file_path, "
+            "e.source, e.origin_ref FROM main.refs f JOIN main.edge_rows e ON e.file = f.key "
+            "JOIN main.refs s ON s.key = e.src LEFT JOIN main.refs d ON d.key = e.dst "
+            f"WHERE f.text IN ({placeholders})"
+        )
+        for row in connection.execute(query, chunk):
+            found[row["file_path"]].append(row)
+    for rows in found.values():
+        rows.sort(key=lambda row: row["target"])
+    return found
+
+
+def _stored_members(stored: dict[str, list[sqlite3.Row]], batch: Sequence[str], lazy: set[str]) -> list[Edge]:
+    """The unresolved non-supertype edges of a batch's lazy files, from the rows the store still holds for them."""
+    excluded = {*HIERARCHY_KINDS, *_DERIVED_KINDS}
+    return [
+        _reset(edge_from_row(row))
+        for path in batch
+        if path in lazy
+        for row in stored.get(path, ())
+        if row["kind"] not in excluded
+    ]
+
+
+def _keep_in_place(
+    connection: sqlite3.Connection, edges: list[Edge], stored: dict[str, list[sqlite3.Row]], replaced: list[str]
+) -> list[Edge]:
+    """Record which stored rows of a batch's files came out different, and return the edges still to be staged.
+
+    AIDEV-NOTE: a refresh used to copy every edge of every re-resolved file into the scratch database, delete it
+    from the store and insert it again. A saved file re-resolves the files that wrote a name it moved (2,500 of
+    23,000 on the zenit workspace per refresh on average, and nearly all of them resolve exactly as before), so
+    one refresh wrote ~10 GB and the daemon 650 GB a day (dalaran 2026-12-09). A file whose edge count is
+    unchanged keeps its rows and rowids; the rows that differ are rewritten where they are, in the file's own
+    order. Any other file is deleted and inserted as before.
+
+    :param stored: The rows the store holds for the batch's files that were not re-extracted (`_stored_edges`).
+    :param replaced: Collects the files whose rows are to be deleted, because their edges are staged whole.
+    """
+    rows: dict[str, list[tuple]] = {path: [] for path in stored}
+    for edge in edges:
+        row = _edge_row(edge)
+        if row[_FILE_POSITION] in rows:
+            rows[row[_FILE_POSITION]].append(row)
+    whole: set[str] = set()
+    changed: list[tuple] = []
+    for path, resolved in rows.items():
+        held = stored[path]
+        if len(held) != len(resolved):
+            whole.add(path)
+            continue
+        for before, after in zip(held, resolved, strict=True):
+            if tuple(before)[1:] != after:
+                keyed = any(before[position + 1] != after[position] for position in _KEYED_POSITIONS)
+                changed.append((before["target"], int(keyed), *after))
+    connection.executemany(
+        f"INSERT INTO scratch.changed (target, keyed, {_EDGE_COLUMNS_SQL}) VALUES (?,?,{_EDGE_PLACEHOLDERS})",  # noqa: S608
+        changed,
+    )
+    replaced.extend(sorted(whole))
+    return [edge for edge in edges if (path := _file_of_edge(edge)) not in rows or path in whole]
+
+
+#: How many changed rows `_publish_changed` holds in memory at a time.
+_CHANGED_ROWS_AT_ONCE = 20_000
+
+
+def _publish_changed(connection: sqlite3.Connection) -> int:
+    """Rewrite the stored rows a build recorded as changed, each under the rowid it has, and return how many."""
+    for column in ("src_id", "dst_id", "file_path"):
+        connection.execute(
+            f"INSERT OR IGNORE INTO main.refs (text) SELECT {column} FROM scratch.changed "  # noqa: S608
+            f"WHERE keyed AND {column} IS NOT NULL"
+        )
+    plain = [column for column in _EDGE_COLUMNS if column not in _KEYED_EDGE_COLUMNS]
+    interned = {"src_id": "src", "dst_id": "dst", "file_path": "file"}
+    every = ", ".join(
+        f"{interned[column]} = (SELECT key FROM main.refs WHERE text = ?)" if column in interned else f"{column} = ?"
+        for column in _EDGE_COLUMNS
+    )
+    written = 0
+    for keyed, columns, assignments in (
+        (0, plain, ", ".join(f"{column} = ?" for column in plain)),
+        (1, list(_EDGE_COLUMNS), every),
+    ):
+        # Read to the end before writing: the reader and the writer are one connection.
+        last = 0
+        while True:
+            rows = connection.execute(
+                f"SELECT {', '.join(columns)}, target, rowid FROM scratch.changed "  # noqa: S608
+                "WHERE keyed = ? AND rowid > ? ORDER BY rowid LIMIT ?",
+                (keyed, last, _CHANGED_ROWS_AT_ONCE),
+            ).fetchall()
+            if not rows:
+                break
+            last = rows[-1]["rowid"]
+            connection.executemany(
+                f"UPDATE main.edge_rows SET {assignments} WHERE rowid = ?",  # noqa: S608
+                (tuple(row)[:-1] for row in rows),
+            )
+            written += len(rows)
+    return written
 
 
 def _base_members(connection: sqlite3.Connection, batch: Sequence[str], lazy: set[str]) -> list[Edge]:
@@ -2514,9 +2668,11 @@ def _resolve_pass(
     overlaid = lane_overlay.is_overlay(connection)
     # An overlay's base rows stay on disk under their masks, so the files whose edges come from the base
     # stage only their supertype edges now and the rest a batch at a time: a lane's dependents are most
-    # of the workspace, and staging them all at once took the scratch database past 6 GB.
-    lazy = lane_overlay.base_visible_files(connection, ordered) if overlaid else set()
-    _unstage(connection, ordered, lazy=lazy)
+    # of the workspace, and staging them all at once took the scratch database past 6 GB. A whole graph
+    # does the same with its own rows: a file that was not re-extracted keeps them (`_keep_in_place`).
+    lazy = lane_overlay.base_visible_files(connection, ordered) if overlaid else set(ordered) - fresh
+    kept = frozenset() if overlaid else frozenset(lazy)
+    _unstage(connection, ordered, lazy=lazy, in_place=not overlaid)
     lazy -= _recover_extracted_edges(connection, plan, overlay, targets - fresh, workers, sources)
 
     lookup = SqliteLookup(connection)
@@ -2533,9 +2689,12 @@ def _resolve_pass(
         supertypes.setdefault(_file_of_edge(edge), []).append(edge)
     del hierarchy
 
+    replaced: list[str] = []
     for batch in _chunks(ordered, _BATCH_FILES):
         files = set(batch)
-        members = _staged(connection, batch, hierarchy=False) + _base_members(connection, batch, lazy)
+        stored = _stored_edges(connection, [path for path in batch if path in kept])
+        members = _staged(connection, batch, hierarchy=False)
+        members += _base_members(connection, batch, lazy) if overlaid else _stored_members(stored, batch, lazy)
         resolver.resolve_members(members)
         pending = [edge for path in batch for edge in supertypes.pop(path, [])] + members
         pending = _apply_overlay(pending, overlay, files)
@@ -2546,11 +2705,17 @@ def _resolve_pass(
         )
         derived += resolver.derive_tests(target_symbols)
         derived += resolver.derive_exercises(pending)
-        _stage(connection, pending + derived, table="resolved")
+        resolved = pending + derived
+        if stored:
+            resolved = _keep_in_place(connection, resolved, stored, replaced)
+        _stage(connection, resolved, table="resolved")
         lookup.release()
         if overlaid:
             stats.restored_files += lane_overlay.restore_unchanged(connection, batch)
             _drop_staged(connection, batch)
+    _delete_edges(connection, replaced)
+    stats.rewritten_edges = _publish_changed(connection)
+    stats.kept_files = len(kept) - len(replaced)
     _publish_resolved(connection)
     _write_facts_status(connection, overlay, plan)
     stats.facts = _facts_stats(connection)

@@ -15,6 +15,8 @@ REPORTED_STATS = (
     "removed_files",
     "reresolved_files",
     "restored_files",
+    "kept_files",
+    "rewritten_edges",
     "owed_names",
     "published_seconds",
     "compacted",

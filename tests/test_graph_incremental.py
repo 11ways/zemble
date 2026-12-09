@@ -190,6 +190,52 @@ def test_java_edit_journey_matches_a_full_rebuild(
     assert stats.reresolved_files == 1, "step 8: a call never resolves to a field"
 
 
+def _edge_rowids(root: Path) -> dict[str, list[int]]:
+    """The rowids of the edge rows a graph stores for each file."""
+    connection = connect(str(root))
+    try:
+        found: dict[str, list[int]] = {}
+        query = "SELECT f.text, e.rowid FROM edge_rows e JOIN refs f ON f.key = e.file ORDER BY e.rowid"
+        for path, rowid in connection.execute(query):
+            found.setdefault(path, []).append(rowid)
+        return found
+    finally:
+        connection.close()
+
+
+def test_a_dependent_file_keeps_the_rows_it_had(
+    graph_fixture_root: Path, graph_cache: Path, tmp_path: Path, either_batching: int
+) -> None:
+    """A file re-resolved because a name it wrote moved is rewritten where it differs, not deleted and inserted."""
+    workspace = tmp_path / "ws"
+    shutil.copytree(graph_fixture_root, workspace)
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    build_graph(str(workspace))
+    before = _edge_rowids(workspace)
+
+    # An overload of the arity its callers write re-resolves every one of them.
+    helpers = workspace / HELPERS
+    one = "    public static double twice(double value) {\n"
+    three = "    public static int twice(int value) {\n        return value * 2;\n    }\n\n"
+    helpers.write_text(helpers.read_text(encoding="utf-8").replace(one, three + one), encoding="utf-8")
+    stats = build_graph(str(workspace), changed_paths=[helpers])
+    _assert_matches_full_rebuild(workspace, scratch, "an overload its callers reach")
+    assert stats.reresolved_files == 5, "the overload's file and the four files calling twice(x)"
+    assert stats.kept_files == 3, "three callers kept their edge count"
+    assert 0 < stats.rewritten_edges < sum(len(rows) for rows in before.values()), "only rows that differ are written"
+
+    after = _edge_rowids(workspace)
+    dependents = {path for path in before if path != HELPERS}
+    resized = {path for path in dependents if len(after[path]) != len(before[path])}
+    assert resized, "a caller that lost a derived edge is stored again whole"
+    for path in sorted(dependents - resized):
+        assert after[path] == before[path], f"{path} kept its edge count, so it keeps its rows"
+    assert not {rowid for path in resized for rowid in after[path]} & {
+        rowid for path in dependents - resized for rowid in after[path]
+    }, "a file stored again takes no row a kept file holds"
+
+
 def test_a_moved_name_reaches_only_the_edges_its_move_can_change() -> None:
     """Arity narrows Java calls alone; compiler facts keep a mapping that stayed; an older debt reaches every edge."""
     method = NameMove(lost=frozenset({"A#m(int)"}), arities=frozenset({1}))

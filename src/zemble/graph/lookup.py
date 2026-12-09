@@ -292,8 +292,9 @@ class SqliteLookup:
     """Answers every lookup with an indexed query, caching what one build touched.
 
     The database is the truth here, which is only sound because the build inserts a changed
-    file's symbols and deletes a re-resolved file's edges BEFORE resolution runs: what the
-    tables hold at that point is exactly the workspace minus the edges about to be rewritten.
+    file's symbols and removes or hides a re-resolved file's supertype edges BEFORE resolution
+    runs: of the stored edges only those are read here, so what the tables answer at that point
+    is exactly the workspace minus the edges about to be rewritten.
     """
 
     def __init__(self, connection: sqlite3.Connection) -> None:
