@@ -16,12 +16,11 @@ from pathlib import Path
 
 from zemble.embedding.base import Embedder
 from zemble.embedding.pricing import CONFIRM_ENV, confirmed, embedder_family, remedies
-from zemble.envknob import env_int
 from zemble.index.file_walker import _DEFAULT_IGNORED_DIRS, ignored_prefix, walk_entries
 from zemble.index.files import MAX_FILE_BYTES, get_extensions
 from zemble.refusal import Refused
 from zemble.types import ContentType
-from zemble.workspace import HOME_CONFIG_RELATIVE_PATH
+from zemble.workspace import HOME_CONFIG_RELATIVE_PATH, WORK_LIMIT_KEY, declared_work_limit_mb
 
 #: An undeclared directory containing this many repositories is probably a parent of workspaces.
 MAX_UNDECLARED_REPOSITORIES = 8
@@ -52,6 +51,10 @@ class BroadRootRefused(ScopeRefused):
 
 class OversizedRootRefused(ScopeRefused):
     """A root holds more source than one build may chunk, so nothing was parsed."""
+
+
+class MalformedCeilingRefused(ScopeRefused):
+    """The work ceiling is named, by the environment or the root's declaration, in a value nobody can read."""
 
 
 @dataclass(frozen=True)
@@ -90,24 +93,46 @@ def megabytes(size: int) -> str:
     return f"{size / 1_000_000:.1f} MB"
 
 
-def work_limit_bytes() -> int:
-    """Return the byte ceiling one build may chunk; 0 or less disables the guard.
+def work_limit_bytes(root: str | Path | None = None) -> int:
+    """Return the byte ceiling one build of `root` may chunk; 0 or less disables the guard.
 
-    The environment names the ceiling in MEGABYTES, because that is the unit a human reads a
-    tree in; nonsense falls back to the default, loudly, rather than crashing a build.
+    The environment names the ceiling in MEGABYTES, because that is the unit a human reads a tree in. Unset, the
+    root's own workspace declaration may name it (``[index] work_limit_mb`` in ``.zemble/home.toml``): a workspace
+    that is that big ON PURPOSE says so where its modules are declared, and a tree carrying copies of itself still
+    passes that figure.
 
+    AIDEV-NOTE: a value nobody can read is refused, never replaced by the default: a malformed environment value fell
+    back to 180 MB with a warning, shadowing the declaration it was meant to override.
+
+    :param root: The directory a build would index; None reads the environment and the default alone.
     :return: The ceiling in bytes.
+    :raises MalformedCeilingRefused: If the environment or the root's declaration names a malformed ceiling.
     """
-    return env_int(WORK_LIMIT_ENV, DEFAULT_WORK_LIMIT_BYTES // 1_000_000) * 1_000_000
+    raw = os.environ.get(WORK_LIMIT_ENV, "").strip()
+    if raw:
+        try:
+            return int(raw) * 1_000_000
+        except ValueError:
+            raise MalformedCeilingRefused(
+                f"{WORK_LIMIT_ENV}={raw!r} is no whole number of megabytes; set it to one, or unset it.", WORK_LIMIT_ENV
+            ) from None
+    if root is None:
+        return DEFAULT_WORK_LIMIT_BYTES
+    try:
+        declared = declared_work_limit_mb(root)
+    except ValueError as error:
+        raise MalformedCeilingRefused(str(error), WORK_LIMIT_ENV) from error
+    return (declared if declared is not None else DEFAULT_WORK_LIMIT_BYTES // 1_000_000) * 1_000_000
 
 
-def exceeds_work_limit(size: int) -> bool:
+def exceeds_work_limit(size: int, root: str | Path | None = None) -> bool:
     """Return whether chunking this many bytes of source would be refused right now.
 
     :param size: The byte volume a build would chunk.
+    :param root: The directory the build would index, whose declaration may name the ceiling.
     :return: Whether the work guard refuses it.
     """
-    limit = work_limit_bytes()
+    limit = work_limit_bytes(root)
     return limit > 0 and not confirmed() and size > limit
 
 
@@ -326,11 +351,13 @@ def work_refusal(estimate: TreeEstimate) -> tuple[str, str] | None:
     :param estimate: What the build would chunk.
     :return: The reason and the environment variable that raises the ceiling, or None.
     """
-    if not exceeds_work_limit(estimate.bytes):
+    if not exceeds_work_limit(estimate.bytes, estimate.root):
         return None
+    declared = not os.environ.get(WORK_LIMIT_ENV, "").strip() and declared_work_limit_mb(estimate.root) is not None
+    source = f" ({HOME_CONFIG_RELATIVE_PATH} [index] {WORK_LIMIT_KEY})" if declared else ""
     return (
         f"{estimate.files:,} files, {megabytes(estimate.bytes)} of source exceeds the "
-        f"{megabytes(work_limit_bytes())} this build may chunk. Nothing was parsed or embedded.",
+        f"{megabytes(work_limit_bytes(estimate.root))}{source} this build may chunk. Nothing was parsed or embedded.",
         WORK_LIMIT_ENV,
     )
 
@@ -372,7 +399,7 @@ def require_affordable_scope(
     # The named lane matches paths as strings, so it measures against the root the BUILD was
     # handed; the walk lane yields relative paths and is indifferent to how the root resolved.
     measured_root = Path(root) if changed is not None else resolved
-    if confirmed() or work_limit_bytes() <= 0:
+    if confirmed() or work_limit_bytes(resolved) <= 0:
         return TreeEstimate(root=resolved, files=0, bytes=0, children=())
     estimate = measure_work(measured_root, content, exclude, previous_manifest, changed, display_root)
     return require_affordable_work(estimate, resolved, embedder)
@@ -384,7 +411,7 @@ def require_affordable_work(estimate: TreeEstimate, root: Path, embedder: Embedd
     :return: The estimate, when nothing refused it.
     :raises OversizedRootRefused: If the measurement exceeds the work limit and nothing confirmed it.
     """
-    if confirmed() or work_limit_bytes() <= 0:
+    if confirmed() or work_limit_bytes(root) <= 0:
         return estimate
     refusal = work_refusal(estimate)
     if refusal is None:

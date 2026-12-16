@@ -18,7 +18,7 @@ from typing import Any
 from zemble.home.deps import DependencyGraph, DependencySource, Reachability, build_graph
 from zemble.home.gradle import DEFAULT_CATALOG, CatalogDeclaration
 from zemble.home.source_sets import SourceSet, classify, compatible
-from zemble.workspace import HOME_CONFIG_RELATIVE_PATH
+from zemble.workspace import HOME_CONFIG_RELATIVE_PATH, INDEX_SECTION, parse_work_limit_mb
 
 try:
     import tomllib
@@ -305,9 +305,14 @@ class HomeConfig:
             name: tuple(_strings(value, f"dupes.{name}", path)) for name, value in _table(raw, "dupes", path).items()
         }
         health = _table(raw, "health", path)
+        # [index] is a fact about indexing the root (zemble.index.scope reads it); home only refuses a malformed one.
+        try:
+            parse_work_limit_mb(raw, path)
+        except ValueError as error:
+            raise ConfigError(str(error)) from error
         unknown = set(raw) - {
             "order", "modules", "forbidden", "tables", "skills", "rules", "dependencies", "source_sets",
-            "dupes", "health",
+            "dupes", "health", INDEX_SECTION,
         }  # fmt: skip
         if unknown:
             raise ConfigError(f"{path}: unknown section(s): {', '.join(sorted(unknown))}")

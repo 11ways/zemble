@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 import pytest
@@ -14,6 +15,7 @@ from zemble.index.scope import (
     BREAKDOWN_LIMIT,
     DEFAULT_WORK_LIMIT_BYTES,
     WORK_LIMIT_ENV,
+    MalformedCeilingRefused,
     estimate_tree,
     work_limit_bytes,
 )
@@ -54,12 +56,77 @@ def _no_parsing(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_work_limit_reading(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The ceiling is read in megabytes, and nonsense falls back to the default."""
+    """The ceiling is read in megabytes, and nonsense is refused by name, never replaced by the default."""
     assert work_limit_bytes() == DEFAULT_WORK_LIMIT_BYTES, "unset means the default"
     monkeypatch.setenv(WORK_LIMIT_ENV, "64")
     assert work_limit_bytes() == 64_000_000, "a human names megabytes, the guard counts bytes"
     monkeypatch.setenv(WORK_LIMIT_ENV, "plenty")
-    assert work_limit_bytes() == DEFAULT_WORK_LIMIT_BYTES, "nonsense falls back rather than crashing a build"
+    with pytest.raises(MalformedCeilingRefused, match=WORK_LIMIT_ENV):
+        work_limit_bytes()
+
+
+def test_a_declared_workspace_names_its_own_ceiling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mock_embedder, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A root whose declaration names `[index] work_limit_mb` is judged against it; copies past it are still refused."""
+    from zemble.home.config import ConfigError, HomeConfig
+
+    root = tmp_path / "workspace"
+    _tree(root)
+    declaration = root / ".zemble" / "home.toml"
+    declaration.parent.mkdir()
+    monkeypatch.delenv(WORK_LIMIT_ENV, raising=False)
+
+    # 1. A declared ceiling below the tree refuses it, and the refusal says where the ceiling came from.
+    declaration.write_text("[index]\nwork_limit_mb = 1\n", encoding="utf-8")
+    with pytest.raises(OversizedRootRefused) as raised:
+        ZembleIndex.from_path(root, embedder=mock_embedder)
+    assert ".zemble/home.toml [index] work_limit_mb" in str(raised.value), "step 1: the declaration is named"
+
+    # 2. A ceiling the workspace declares above its real size admits the whole tree, home reading the same file.
+    declaration.write_text("[index]\nwork_limit_mb = 2\n", encoding="utf-8")
+    assert work_limit_bytes(root) == 2_000_000, "step 2: THE ASSERTION -- the root's declaration names the ceiling"
+    assert ZembleIndex.from_path(root, embedder=mock_embedder).stats.indexed_files > 1, "step 2: indexed whole"
+    HomeConfig.load(root)
+
+    # 3. The environment is the operator's: it wins over the declaration.
+    monkeypatch.setenv(WORK_LIMIT_ENV, "1")
+    assert work_limit_bytes(root) == 1_000_000, "step 3: the environment overrides the declaration"
+    monkeypatch.delenv(WORK_LIMIT_ENV)
+
+    # 4. Only the root's own declaration counts: a sub-path is a smaller build than the one its ancestor declared.
+    assert work_limit_bytes(root / "vendored") == DEFAULT_WORK_LIMIT_BYTES, "step 4: the default below the root"
+
+    # 5. A ceiling nobody can read is refused, never replaced by the default.
+    for malformed in ("work_limit_mb = 0", "work_limit_mb = 'big'", "work_limit = 400"):
+        declaration.write_text(f"[index]\n{malformed}\n", encoding="utf-8")
+        with pytest.raises(MalformedCeilingRefused):
+            work_limit_bytes(root)
+        with pytest.raises(ConfigError):
+            HomeConfig.load(root)
+
+    # 6. A malformed environment value never shadows a valid declaration with the default: it is refused by name.
+    declaration.write_text("[index]\nwork_limit_mb = 2\n", encoding="utf-8")
+    monkeypatch.setenv(WORK_LIMIT_ENV, "lots")
+    with pytest.raises(MalformedCeilingRefused, match=WORK_LIMIT_ENV):
+        work_limit_bytes(root)
+    monkeypatch.delenv(WORK_LIMIT_ENV)
+
+    # 7. On the command line both are a refusal: its message on stderr and exit 1, never a traceback.
+    from zemble.cli import _cli_main
+
+    for command in (["index", str(root)], ["embed-status", str(root)]):
+        for env, text in ((None, "work_limit_mb = 'big'"), ("lots", "work_limit_mb = 2")):
+            declaration.write_text(f"[index]\n{text}\n", encoding="utf-8")
+            if env:
+                monkeypatch.setenv(WORK_LIMIT_ENV, env)
+            monkeypatch.setattr(sys, "argv", ["zemble", *command])
+            with pytest.raises(SystemExit) as raised:
+                _cli_main()
+            err = capsys.readouterr().err
+            assert raised.value.code == 1, f"step 7: {command[0]} refuses ({env or 'declaration'})"
+            assert "Traceback" not in err and ("work_limit_mb" in err or WORK_LIMIT_ENV in err), f"step 7: {err}"
+            monkeypatch.delenv(WORK_LIMIT_ENV, raising=False)
 
 
 def test_the_default_admits_a_real_workspace() -> None:

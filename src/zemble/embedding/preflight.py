@@ -261,7 +261,7 @@ def embed_status(
         estimated_usd=estimate_cost(tokens, price),
         cache_path=cache_path,
         source_bytes=estimate.bytes,
-        work_limit_bytes=work_limit_bytes(),
+        work_limit_bytes=work_limit_bytes(root),
         budget_usd=applicable_budget_usd(price),
         budget_tokens=budget_tokens(price),
         would_refuse=refused,

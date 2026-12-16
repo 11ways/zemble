@@ -12,6 +12,7 @@ import sys
 
 from zemble.embedding.preflight import embed_status
 from zemble.embedding.registry import EmbedderSpecError
+from zemble.refusal import Refused
 
 EMBED_STATUS_COMMANDS = ("embed-status",)
 
@@ -55,7 +56,7 @@ def run_embed_status(args: argparse.Namespace) -> int:
     dupes = parse_kinds(args.dupes) if args.dupes else ()
     try:
         status = embed_status(args.path, content, args.embedder, exclude=tuple(args.exclude), dupes=dupes)
-    except (FileNotFoundError, EmbedderSpecError) as exc:
+    except (Refused, FileNotFoundError, EmbedderSpecError) as exc:
         print(str(exc), file=sys.stderr)
         return EXIT_ERROR
     print(json.dumps(status.to_dict()) if args.json else status.to_text())

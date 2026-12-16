@@ -1998,8 +1998,9 @@ def test_a_pool_never_starts_more_workers_than_batches(monkeypatch: pytest.Monke
 
 
 def test_a_lanes_focused_run_reads_its_bases_unit_index(tmp_path: Path) -> None:
-    """A lane of an indexed workspace parses only the files it changed; the answer is the base's."""
+    """A lane parses only the files it changed: the base's rows answer the rest, whichever root extracted them."""
     from tests.conftest import git
+    from zemble.dedup.unitcache import INDEX_FILE_NAME, root_cache_folder
 
     base = (tmp_path / "ws").resolve()
     repo = base / "alpha"
@@ -2012,37 +2013,68 @@ def test_a_lanes_focused_run_reads_its_bases_unit_index(tmp_path: Path) -> None:
     git(repo, "commit", "-q", "-m", "initial")
     focus = ("alpha/src/LogicA.java",)
     options = DupeOptions(kinds=tuple(CloneKind), logic_threshold=0.5, focus=focus)
+    base_index = root_cache_folder(base) / INDEX_FILE_NAME
 
     def extracted(report) -> str:
         return next(note for note in report.notes if note.startswith("focus:"))
 
-    # 1. The base's focused run builds the base's unit index.
+    def lane_of(name: str) -> Path:
+        lane = (tmp_path / name).resolve()
+        lane.mkdir()
+        git(repo, "worktree", "add", "-q", "--detach", str(lane / "alpha"))
+        return lane
+
+    # 1. The first lane of a base no scan ever ran on extracts every file, and hands the base the rows they share.
+    assert not base_index.exists(), "setup: the base was never scanned"
+    seeded = find_duplication(lane_of("seeder"), options, embedder=BagOfWordsEmbedder())
+    files = seeded.analyzed_files
+    assert f"{files} of {files} file(s) extracted" in extracted(seeded), "step 1: a cold lane extracts every file"
+    assert base_index.is_file(), "step 1: THE ASSERTION -- the lane created and filled its base's index"
+
+    # 2. The base's own focused run reads those rows: nothing is extracted again.
     warmed = find_duplication(base, options, embedder=BagOfWordsEmbedder())
-    files = warmed.analyzed_files
+    assert f"0 of {files} file(s) extracted" in extracted(warmed), "step 2: the base reads what its lane extracted"
+    assert _wire(warmed.classes) == _wire(seeded.classes), "step 2: the same answer"
 
-    # 2. A new lane holding a worktree of the repo extracts nothing: every row is the base's.
-    lane = (tmp_path / "lane").resolve()
-    lane.mkdir()
-    git(repo, "worktree", "add", "-q", "--detach", str(lane / "alpha"))
+    # 3. A new lane holding a worktree of the repo extracts nothing: every row is the base's.
+    lane = lane_of("lane")
     first = find_duplication(lane, options, embedder=BagOfWordsEmbedder())
-    assert f"0 of {files} file(s) extracted" in extracted(first), "step 2: a lane reads its base's rows"
-    assert _wire(first.classes) == _wire(warmed.classes), "step 2: the lane gets the base's answer"
-    assert any("0 not mirrored yet" in note for note in first.notes), "step 2: the lane reads the base's vectors"
+    assert f"0 of {files} file(s) extracted" in extracted(first), "step 3: a lane reads its base's rows"
+    assert _wire(first.classes) == _wire(warmed.classes), "step 3: the lane gets the base's answer"
+    assert any("0 not mirrored yet" in note for note in first.notes), "step 3: the lane reads the base's vectors"
 
-    # 3. A file the lane changed is extracted (and only that one), and its new copy is compared.
-    (lane / "alpha" / "src" / "LogicE.java").write_text(_LOGIC_D.replace("LogicD", "LogicE"))
+    # 4. A file the lane changed that HAS a base row is parsed again, and the report is the new content's: a base row
+    #    answers only the exact content it was extracted from.
+    def in_classes(report, rel: str) -> bool:
+        return any(m.startswith(f"{rel}:") for clone in report.classes for m in _members(clone))
+
+    assert in_classes(first, "alpha/src/LogicD.java"), "setup: LogicD joins the focus's class from its base row"
+    (lane / "alpha" / "src" / "LogicD.java").write_text("class LogicD {\n    int unrelated() { return 7; }\n}\n")
     edited = find_duplication(lane, options, embedder=BagOfWordsEmbedder())
-    assert f"1 of {files + 1} file(s) extracted" in extracted(edited), "step 3: only the lane's new file is parsed"
-    joined = [clone for clone in edited.classes if any(m.startswith("alpha/src/LogicE.java:") for m in _members(clone))]
-    assert joined, "step 3: the lane's new copy joins a class with the focus"
+    assert f"1 of {files} file(s) extracted" in extracted(edited), "step 4: the edited file alone is parsed again"
+    assert not in_classes(edited, "alpha/src/LogicD.java"), "step 4: THE ASSERTION -- the new content, not the row's"
 
-    # 4. The base's index is never written by a lane run.
-    from zemble.dedup.unitcache import INDEX_FILE_NAME, root_cache_folder
-
-    base_index = root_cache_folder(base) / INDEX_FILE_NAME
+    # 5. The base's index is never written by a lane run whose rows hold no content the base's files hold.
     before = base_index.stat().st_mtime_ns
     find_duplication(lane, options, embedder=BagOfWordsEmbedder())
-    assert base_index.stat().st_mtime_ns == before, "step 4: the base's index stays untouched"
+    assert base_index.stat().st_mtime_ns == before, "step 5: the base's index stays untouched"
+
+    # 6. A failed extraction is no fact about the content: a lane never hands it to the base, and no lane reads the
+    #    base's own failure as an answer.
+    from zemble.dedup.unitcache import FileRow, UnitIndex, content_digest
+
+    rel = "alpha/src/LogicA.java"
+    digest = content_digest((base / rel).read_bytes())
+    failing = UnitIndex(lane, "a-signature")
+    failing.store([FileRow.of(rel, digest, None)])
+    failing.close()
+    later = UnitIndex(lane_of("later"), "a-signature")
+    assert later.known({rel: digest}) == set(), "step 6: THE ASSERTION -- one lane's failure never reaches the base"
+    own = UnitIndex(base, "a-signature")
+    own.store([FileRow.of(rel, digest, None)])
+    own.close()
+    assert later.load({rel: digest}) == {}, "step 6: the base's own failure is never a lane's answer"
+    later.close()
 
 
 def test_a_partial_scan_never_calls_an_ignore_entry_stale(tmp_path: Path) -> None:

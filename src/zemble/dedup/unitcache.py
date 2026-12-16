@@ -132,10 +132,18 @@ def root_cache_folder(root: Path) -> Path:
 
 
 def lane_base(root: Path) -> Path | None:
-    """Return the base workspace whose dupes caches a lane root reads, or None for a root that is no lane."""
+    """Return the base workspace whose dupes caches a lane root reads and fills, or None for a root that is no lane.
+
+    AIDEV-NOTE: a lane root's base is its base whether or not a scan of the base itself ever ran. Requiring the base's
+    own index made every lane of a base nobody scans (pushes run from lanes, never from the base) extract the whole
+    workspace from nothing: 515 s of a 516 s push check, 2026-12-16 (lanes/media-svg, 27,950 files). A lane hands the
+    base the rows of the content they share, so the first lane fills it and the next one reads it.
+    """
     from zemble.lane import find_lane
 
     found = find_lane(root, lambda base: (root_cache_folder(Path(base)) / INDEX_FILE_NAME).is_file())
+    if found is None:
+        found = find_lane(root, lambda _base: True)
     if found is None or found[1] is not None:
         return None
     return found[0].base
@@ -157,23 +165,17 @@ class UnitIndex:
     """
 
     def __init__(self, root: Path, signature: str) -> None:
-        """Open (creating if needed) the index of a root."""
-        folder = root_cache_folder(root)
-        folder.mkdir(parents=True, exist_ok=True)
-        from zemble.cache import mark_root
-
-        mark_root(folder, str(root))
-        self.path = folder / INDEX_FILE_NAME
+        """Open (creating if needed) the index of a root, and of its base when the root is a lane."""
         self.signature = signature
-        self._connection = sqlite3.connect(self.path, timeout=_BUSY_TIMEOUT_SECONDS)
-        self._connection.execute("PRAGMA journal_mode=WAL")
-        self._connection.executescript(_SCHEMA)
-        with self._connection:
-            self._connection.execute(
-                "INSERT OR REPLACE INTO signatures (signature, day) VALUES (?, ?)", (signature, today())
-            )
+        self.path = _open_folder(root)
+        self._connection = _connect(self.path, signature)
         self.base_root = lane_base(root)
-        self.base_path = None if self.base_root is None else root_cache_folder(self.base_root) / INDEX_FILE_NAME
+        self.base_path = None
+        if self.base_root is not None:
+            self.base_path = _open_folder(self.base_root)
+            if not self.base_path.is_file():
+                # The base's first rows come from a lane: its file is created, never rewritten by a lane's mere read.
+                _connect(self.base_path, signature).close()
 
     def close(self) -> None:
         """Close the connection."""
@@ -192,14 +194,17 @@ class UnitIndex:
         return set(self._read_both(wanted, _matching_digests))
 
     def _read_both(self, wanted: Mapping[str, str], read: Callable[..., dict[str, _Read]]) -> dict[str, _Read]:
-        """Read the matches of the wanted paths from this index, then the misses from a lane's base."""
+        """Read the matches of the wanted paths from this index, then the misses from a lane's base.
+
+        A failed extraction is never read from the base: it says what happened to one run, not what the content holds.
+        """
         found = read(self._connection, self.signature, wanted)
         if self.base_path is not None:
             missing = {path: digest for path, digest in wanted.items() if path not in found}
             if missing:
                 base = sqlite3.connect(f"file:{self.base_path}?mode=ro", uri=True, timeout=_BUSY_TIMEOUT_SECONDS)
                 try:
-                    found.update(read(base, self.signature, missing))
+                    found.update(read(base, self.signature, missing, extracted_only=True))
                 except sqlite3.DatabaseError:
                     pass
                 finally:
@@ -207,13 +212,19 @@ class UnitIndex:
         return found
 
     def store(self, rows: Iterable[FileRow]) -> None:
-        """Write rows, replacing each path's previous one; a lane also hands its base the rows of shared content."""
+        """Write rows, replacing each path's previous one; a lane also hands its base its extracted shared rows.
+
+        AIDEV-NOTE: a failed row (a parse that raised, a MemoryError) stays the lane's own: shared, one lane's transient
+        failure would hide that file's duplicates from the base and every later lane.
+        """
         rows = list(rows)
         _write_rows(self._connection, self.signature, rows)
         if self.base_root is None or self.base_path is None:
             return
         shared = []
         for row in rows:
+            if row.failed:
+                continue
             try:
                 if content_digest((self.base_root / row.path).read_bytes()) == row.digest:
                     shared.append(row)
@@ -247,15 +258,36 @@ class UnitIndex:
             self._connection.execute("DELETE FROM signatures WHERE day < ?", (stale,))
 
 
+def _open_folder(root: Path) -> Path:
+    """Create a root's cache folder, mark it as that root's, and return its index file's path."""
+    folder = root_cache_folder(root)
+    folder.mkdir(parents=True, exist_ok=True)
+    from zemble.cache import mark_root
+
+    mark_root(folder, str(root))
+    return folder / INDEX_FILE_NAME
+
+
+def _connect(path: Path, signature: str) -> sqlite3.Connection:
+    """Open an index file with its schema, recording that `signature` is in use today."""
+    connection = sqlite3.connect(path, timeout=_BUSY_TIMEOUT_SECONDS)
+    connection.execute("PRAGMA journal_mode=WAL")
+    connection.executescript(_SCHEMA)
+    with connection:
+        connection.execute("INSERT OR REPLACE INTO signatures (signature, day) VALUES (?, ?)", (signature, today()))
+    return connection
+
+
 def _matching(
-    connection: sqlite3.Connection, signature: str, wanted: Mapping[str, str], columns: str
+    connection: sqlite3.Connection, signature: str, wanted: Mapping[str, str], columns: str, extracted_only: bool
 ) -> Iterator[tuple]:
     """Yield one signature's rows of the wanted paths whose stored digest is the wanted one: path, digest, columns."""
     connection.execute("CREATE TEMP TABLE IF NOT EXISTS wanted (path TEXT PRIMARY KEY)")
     connection.execute("DELETE FROM wanted")
     connection.executemany("INSERT OR IGNORE INTO wanted (path) VALUES (?)", ((path,) for path in wanted))
     cursor = connection.execute(
-        f"SELECT path, digest{columns} FROM files WHERE signature = ? AND path IN (SELECT path FROM wanted)",
+        f"SELECT path, digest{columns} FROM files WHERE signature = ? AND path IN (SELECT path FROM wanted)"
+        + (" AND failed = 0" if extracted_only else ""),
         (signature,),
     )
     for row in cursor:
@@ -263,17 +295,23 @@ def _matching(
             yield row
 
 
-def _matching_rows(connection: sqlite3.Connection, signature: str, wanted: Mapping[str, str]) -> dict[str, FileRow]:
-    """Read one signature's rows of the wanted paths whose stored digest is the wanted one."""
+def _matching_rows(
+    connection: sqlite3.Connection, signature: str, wanted: Mapping[str, str], extracted_only: bool = False
+) -> dict[str, FileRow]:
+    """Read one signature's rows of the wanted paths whose stored digest is the wanted one (failed ones left out)."""
     return {
         path: FileRow(path=path, digest=digest, failed=bool(failed), hashes=hashes, bodies=tuple(pickle.loads(bodies)))
-        for path, digest, failed, hashes, bodies in _matching(connection, signature, wanted, ", failed, hashes, bodies")
+        for path, digest, failed, hashes, bodies in _matching(
+            connection, signature, wanted, ", failed, hashes, bodies", extracted_only
+        )
     }
 
 
-def _matching_digests(connection: sqlite3.Connection, signature: str, wanted: Mapping[str, str]) -> dict[str, str]:
+def _matching_digests(
+    connection: sqlite3.Connection, signature: str, wanted: Mapping[str, str], extracted_only: bool = False
+) -> dict[str, str]:
     """Read the paths (with their digests) of the rows `_matching_rows` would read, and nothing else."""
-    return {path: digest for path, digest in _matching(connection, signature, wanted, "")}
+    return {path: digest for path, digest in _matching(connection, signature, wanted, "", extracted_only)}
 
 
 def _write_rows(connection: sqlite3.Connection, signature: str, rows: Sequence[FileRow]) -> None:
