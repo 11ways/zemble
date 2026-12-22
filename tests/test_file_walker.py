@@ -341,10 +341,105 @@ def test_the_last_matching_ignore_pattern_decides_and_no_other_is_asked(
 
     counted = tuple(replace(one, pattern=Counted(one.pattern)) for one in prepared)
     specs[-1] = replace(specs[-1], patterns=counted)
+    tracked = file_walker.TrackedSource(tmp_path)
     expected = {"src/a.py": False, "src/deep/b.py": False, "src/x.log": True, "src/keep.log": False, "other/c.py": True}
     for path, ignored in expected.items():
         forwards = [one.include for one in prepared if one.pattern.match_file(path) is not None]
         asked.clear()
-        assert file_walker._is_ignored(path, False, specs)[0] is ignored is forwards[-1], path
+        decided = file_walker._deciding(path, False, specs, tracked)
+        assert decided is not None and decided.include is ignored is forwards[-1], path
         matching = [index for index, one in enumerate(prepared) if one.pattern.match_file(path) is not None]
         assert len(asked) == len(prepared) - matching[-1], f"{path}: nothing before the deciding pattern is asked"
+
+
+def test_what_git_tracks_below_a_source_root_is_code_whatever_its_package_is_called(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A package `build` or a source set `dist` holding tracked source is walked; output and decisions stay out."""
+    import subprocess
+
+    from tests.conftest import git
+    from zemble.daemon.watch import IgnoreRules
+    from zemble.index.file_walker import ignored_prefix
+
+    workspace = (tmp_path / "ws").resolve()
+    app = workspace / "app"
+    tracked = {
+        "src/server/java/x/build/Plan.java",
+        "src/dist/java/x/dist/Archives.java",
+        "src/server/java/x/gen/Forced.java",
+        "src/server/java/x/vendor/Kept.java",
+        "src/server/java/x/Main.java",
+        # Tracked, but no source set or package: a committed bundle, and output a placeholder keeps in git.
+        "dist/Bundle.java",
+        "src/web/dist/.gitkeep",
+    }
+    untracked = {
+        "build/generated-sources/src/main/java/x/Gen.java",
+        "src/web/dist/Out.java",
+        "src/server/java/x/node_modules/Dep.java",
+        "src/server/java/x/gen/New.java",
+        "src/server/java/x/build/deep/New.java",
+    }
+    for relative in tracked | untracked:
+        _touch(app / relative, "class X {}\n")
+    # The workspace's own file undoes the built-in names for its projects and repeats them, as zenit-workspace's does.
+    _touch(workspace / ".zembleignore", "!/[a-z]*/\nbuild/\ndist/\nnode_modules/\n")
+    _touch(app / ".gitignore", "build/\ngen/\n")
+    _touch(app / ".zembleignore", "vendor/\n")
+    subprocess.run(["git", "init", "-q", "-b", "main", str(app)], check=True)
+    walked = lambda root: {path.relative_to(app).as_posix() for path in walk_files(root, [".java"])}  # noqa: E731
+
+    # 1. Nothing is tracked yet: every ignore rule holds as written.
+    assert walked(workspace) == walked(app) == {"src/server/java/x/Main.java"}, "step 1: the names are only guesses"
+
+    # 2. Tracked source below `src` is walked, from the workspace and from the checkout itself, and so is a file
+    #    just written into such a package. A bundle, output, and what a `.zembleignore` decided stay out.
+    git(app, "add", "-f", *sorted(tracked))
+    code = {
+        "src/server/java/x/build/Plan.java",
+        "src/server/java/x/build/deep/New.java",
+        "src/dist/java/x/dist/Archives.java",
+        "src/server/java/x/gen/Forced.java",
+        "src/server/java/x/gen/New.java",
+        "src/server/java/x/Main.java",
+    }
+    assert walked(workspace) == code, "step 2: from the workspace"
+    assert walked(app) == code, "step 2: from the checkout"
+
+    # 3. A named path is judged as the walk judges it, so the watcher and the graph agree with it.
+    rules = IgnoreRules(workspace, [".java"])
+    for relative in tracked | untracked:
+        named = ignored_prefix(workspace, f"app/{relative}")
+        assert (named is None) == (relative in code), f"step 3: {relative}: {named}"
+        assert rules.matches(app / relative) == (relative in code), f"step 3: the watcher on {relative}"
+
+    # 4. What stops a path names the pattern and the file it stands in.
+    from zemble.index.file_walker import ignored_at
+
+    kept = ignored_at(workspace, "app/src/server/java/x/vendor/Kept.java")
+    assert kept is not None and kept.prefix == "app/src/server/java/x/vendor", "step 4"
+    assert "`vendor/`" in kept.why and str(app / ".zembleignore") in kept.why, f"step 4: {kept.why}"
+    built_in = ignored_at(app, "dist/Bundle.java")
+    assert built_in is not None and "built-in" in built_in.why, f"step 4: {built_in}"
+
+    # 5. A package that left git and the disk is still named to the watcher, so an index drops what it held.
+    git(app, "commit", "-q", "-m", "all")
+    git(app, "rm", "-q", "-r", "src/server/java/x/build")
+    (app / "src/server/java/x/build/deep/New.java").unlink()
+    (app / "src/server/java/x/build/deep").rmdir()
+    (app / "src/server/java/x/build").rmdir()
+    assert rules.matches(app / "src/server/java/x/build/Plan.java"), "step 5: the deletion is seen"
+
+    # 6. A burst of output below `src` (an install into `node_modules/`) costs the watcher and a walk one git call each.
+    import zemble.lane
+
+    asked: list[Path] = []
+    real = zemble.lane.tracked_files
+    monkeypatch.setattr(zemble.lane, "tracked_files", lambda checkout: asked.append(checkout) or real(checkout))
+    fresh = IgnoreRules(workspace, [".java"])
+    for index in range(20):
+        assert not fresh.matches(app / f"src/server/java/x/node_modules/Dep{index}.java"), "step 6: output stays out"
+    assert asked == [app], "step 6: THE ASSERTION -- git is asked once for the burst"
+    walked(workspace)
+    assert asked == [app, app], "step 6: and once for a walk"

@@ -742,18 +742,23 @@ cost that follows the focus, not the workspace. It reports exactly the classes a
 whole run reports that have a member under a focus path -- same kinds, floors,
 keys, members and reasons -- and leaves every other class out. The JSON gains
 `"focus": [...]` (empty on a whole run) and `"unread_focus": [...]`: the files the focus
-names that the scan left out (ignored, over the size cap, no code), and the focus files
-whose extraction failed. No class speaks for those, so "no duplicate" is not an answer
-about them. Nothing else in the shape changes.
+names that the scan left out (ignored, over the size cap, no code, gone, outside the root),
+and the focus files whose extraction failed. No class speaks for those, so "no duplicate" is
+not an answer about them; every other named file was read. `"unread_reasons": {path: why}`
+says why for each, an ignored one with the pattern and the ignore file it stands in. Nothing
+else in the shape changes.
 `--baseline`/`--save-baseline` are refused with it: a baseline would read every
 class it leaves out as resolved.
 
 How it stays cheap:
 
 - **Unit index.** Every scanned file's row -- both stream hashes of every unit,
-  and its whole-body units -- is kept in `dupes-units.sqlite` in the root's cache
-  folder, keyed by path, content digest and an extraction signature (options,
-  the source of the dedup and language modules, grammar package versions). A
+  and its whole-body units -- is kept in `dupes-units-<version>.sqlite` in the root's
+  cache folder, keyed by path, content digest and an extraction signature (options,
+  the source of the dedup and language modules, grammar package versions). The version
+  in the name stands for that source and those packages, so another version's rows are
+  a file of their own: deleted once nobody ran it for a week, or at once by
+  `zemble clear orphans`. A
   warm run parses nothing but the files holding a hash that a focus unit holds
   and some other unit holds too; a clean focus parses nothing at all. Rows of a
   file a whole-root walk no longer finds go, and so do extractions nobody ran

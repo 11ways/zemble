@@ -383,9 +383,9 @@ class DupeReport:
     lane: Lane | None = None
     #: The paths a focused run reported classes for (`--focus`); empty for a run that reported every class.
     focus: tuple[str, ...] = ()
-    #: The files the focus names that this run did not read (ignored, too large, no code), and focus files whose
-    #: extraction failed: no class speaks for them. A focus on a folder names no file in it.
-    unread_focus: list[str] = field(default_factory=list)
+    #: Why each file the focus names was not read (ignored, too large, no code, gone, its extraction failed): no class
+    #: speaks for them. Every other named file was read; a focus on a folder names no file in it.
+    unread_focus: dict[str, str] = field(default_factory=dict)
     #: Classes a justified `.zemble/dupes.ignore` entry took out of the report.
     suppressed: list[CloneClass] = field(default_factory=list)
     #: Ignore-file violations: entries without a justification, and entries matching nothing.
@@ -430,6 +430,7 @@ class DupeReport:
             "lane": self.lane.value if self.lane is not None else None,
             "focus": list(self.focus),
             "unread_focus": list(self.unread_focus),
+            "unread_reasons": dict(self.unread_focus),
             "notes": list(self.notes),
             "suppressed": len(self.suppressed),
             "ignore_problems": list(self.ignore_problems),

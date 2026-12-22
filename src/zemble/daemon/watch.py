@@ -16,7 +16,7 @@ from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
-from zemble.index.file_walker import duplicate_tree_prefix, ignored_prefix
+from zemble.index.file_walker import TrackedSource, duplicate_tree_prefix, ignored_prefix
 
 logger = logging.getLogger(__name__)
 
@@ -68,6 +68,8 @@ class IgnoreRules:
         # copy (the parent of a changed path), each with when it was judged so.
         self._copies: dict[str, float] = {}
         self._plain: dict[str, float] = {}
+        # What git tracks below the root, with when it was first asked: kept as long as a plain verdict.
+        self._tracked: tuple[TrackedSource, float] | None = None
 
     def matches(self, path: Path) -> bool:
         """Return whether a changed path is one the index cares about.
@@ -89,7 +91,10 @@ class IgnoreRules:
             return True
         if path.suffix.lower() not in self.extensions or relative is None:
             return False
-        return ignored_prefix(self.root, relative, mirrored_root=self.mirrored_root) is None
+        now = time.monotonic()
+        if self._tracked is None or now - self._tracked[1] >= PLAIN_VERDICT_SECONDS:
+            self._tracked = (TrackedSource(self.root), now)
+        return ignored_prefix(self.root, relative, mirrored_root=self.mirrored_root, tracked=self._tracked[0]) is None
 
     def _copy_prefix(self, relative: str) -> str | None:
         """The directory holding a root-relative path that the walk skips as a lane or worktree copy, or None."""

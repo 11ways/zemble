@@ -72,6 +72,7 @@ class OrphanKind(str, Enum):
     TEMP_LEFTOVER = ("temp-leftover", "temporary leftover")
     STAGING_LEFTOVER = ("staging-leftover", "index generation a killed build left unpublished")
     RETIRED_GRAPH = ("retired-graph", "retired graph version or superseded graph.sqlite")
+    RETIRED_UNITS = ("retired-units", "clone-report index of another zemble version")
     INDEX_COVERED = ("index-covered", "index a wider index of the same root covers")
     INDEX_UNDER_ANCESTOR = ("index-under-ancestor", "sub-root index an ancestor's index answers for")
     GRAPH_UNDER_ANCESTOR = ("graph-under-ancestor", "sub-root graph an ancestor's graph answers for")
@@ -107,6 +108,9 @@ def find_orphans(cache_folder: Path, *, max_age_days: int = DEFAULT_MAX_AGE_DAYS
     :param max_age_days: Age past which a git-URL entry and an unused embedder file go.
     :return: The orphans, key folders first, in a stable order.
     """
+    # Imported here: the clone scan's grammars are nothing a command line that only searches should load.
+    from zemble.dedup.unitcache import retired_index_files
+
     now = time.time()
     oldest = now - max_age_days * _SECONDS_PER_DAY
     orphans: list[Orphan] = []
@@ -124,6 +128,9 @@ def find_orphans(cache_folder: Path, *, max_age_days: int = DEFAULT_MAX_AGE_DAYS
         retired = tuple(retired_graph_files(graph)) if graph.is_dir() else ()
         if retired:
             orphans.append(Orphan(OrphanKind.RETIRED_GRAPH, graph, sum(map(_size, retired)), retired))
+        units = tuple(retired_index_files(entry))
+        if units:
+            orphans.append(Orphan(OrphanKind.RETIRED_UNITS, entry, sum(map(_size, units)), units))
         covered = covered_variants(entry)
         for index_path in covered:
             orphans.append(_index_components_orphan(OrphanKind.INDEX_COVERED, index_path))
@@ -223,7 +230,7 @@ def remove_orphan(orphan: Orphan) -> bool:
             return True
         case OrphanKind.UNNAMED_STALE | OrphanKind.LEAST_RECENTLY_USED:
             return _remove_unless_in_use(orphan)
-        case OrphanKind.EMBEDDER_UNUSED | OrphanKind.TEMP_LEFTOVER:
+        case OrphanKind.EMBEDDER_UNUSED | OrphanKind.TEMP_LEFTOVER | OrphanKind.RETIRED_UNITS:
             # Checked again right before deleting: the scan may be minutes old.
             if any(held_open(path) for path in orphan.files):
                 return False
@@ -242,7 +249,6 @@ def remove_orphan(orphan: Orphan) -> bool:
             removed = remove_graph(orphan.target)
             _prune_empty(orphan.target)
             return removed
-
 
 
 def _remove_unless_in_use(orphan: Orphan) -> bool:
@@ -266,6 +272,7 @@ def _remove_unless_in_use(orphan: Orphan) -> bool:
     except OSError:
         return False
     return True
+
 
 def _prune_empty(folder: Path) -> None:
     """Remove a variant folder and the root folder above it once nothing but a publish lock is left."""

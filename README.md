@@ -339,7 +339,8 @@ overrides (`--embedder`, `--reranker`, `--intent`, `--yes`) also require `--no-d
 files outright, and `zemble clear index|savings|orphans|all` empties the
 caches. `zemble clear orphans` removes what nothing reads again (indexes, lane overlays
 and graphs whose root is gone - the daemon prunes those itself every few hours -, git-URL
-indexes past `--max-age-days`, embedder caches no index uses, retired graph versions, temp
+indexes past `--max-age-days`, embedder caches no index uses, retired graph versions, the
+clone-report indexes of other zemble versions (450 MB each on a big workspace), temp
 leftovers); `zemble clear embeddings` sweeps the vectors no index references and nobody used
 within `--grace-days`, then VACUUMs. Both take `--dry-run`, which lists what would go with its
 size. A lane - a folder of `git worktree`s of an indexed workspace - is served as an overlay of
@@ -363,7 +364,12 @@ generated/     # exclude a generated directory
 
 A leading `!` on an extension pattern force-includes files zemble would not index by
 default. Well-known non-source directories (`node_modules/`, `.venv/`, `dist/`, `build/`,
-`__pycache__/` and friends) are always skipped regardless of ignore files.
+`__pycache__/` and friends) are skipped regardless of ignore files.
+
+Those names and `.gitignore` say nothing about what git tracks as source below a `src`
+directory: a package `src/main/java/app/build/` or a source set `src/dist/` is read once git
+tracks a source file in it, new files beside it included. To leave tracked code out, name it in
+a `.zembleignore`, which holds for tracked files too (repeating a built-in name there does not).
 
 </details>
 

@@ -272,6 +272,15 @@ def _git(directory: Path, *arguments: str) -> list[str]:
     return [record for record in completed.stdout.decode("utf-8", "surrogateescape").split("\0") if record]
 
 
+def tracked_files(checkout: Path) -> list[str]:
+    """Return the path, relative to a checkout, of every file git tracks in it.
+
+    :raises OSError: When git cannot run.
+    :raises subprocess.SubprocessError: When git fails or takes too long.
+    """
+    return _git(checkout, "ls-files", "-z")
+
+
 @dataclass
 class _RepoState:
     """What git says about one matched checkout: which tracked files may differ from the base's."""
@@ -288,7 +297,7 @@ def _repo_state(pair: RepoPair) -> _RepoState | None:
     """
     try:
         base_head = _git(pair.base_dir, "rev-parse", "HEAD")[0].strip()
-        tracked = _git(pair.lane_dir, "ls-files", "-z")
+        tracked = tracked_files(pair.lane_dir)
         lane_moved = _git(pair.lane_dir, "diff", "--name-only", "--no-renames", "-z", base_head, "--")
         base_moved = _git(pair.base_dir, "diff", "--name-only", "--no-renames", "-z", "HEAD", "--")
     except (OSError, subprocess.SubprocessError, IndexError) as exc:
@@ -383,4 +392,5 @@ __all__ = [
     "lane_scope",
     "main_worktree",
     "mirrored_root",
+    "tracked_files",
 ]

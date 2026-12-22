@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import TypeVar
 
 import numpy as np
+from pathspec import GitIgnoreSpec
 
 from zemble.dedup.homes import judge_classes
 from zemble.dedup.idioms import holed_classes, idiom_classes
@@ -39,7 +40,7 @@ from zemble.dedup.units import FileUnits, extract_file
 from zemble.dedup.vocabulary import vocabulary_classes
 from zemble.embedding.base import Embedder
 from zemble.home.config import ConfigError, HomeConfig
-from zemble.index.file_walker import compile_ignore, walk_entries
+from zemble.index.file_walker import compile_ignore, ignored_at, walk_entries
 from zemble.lane import mirrored_root
 from zemble.parallel import pool_context, pooled
 
@@ -107,9 +108,41 @@ class DupeOptions:
 
 @dataclass
 class _Scan:
-    """The files one run will read, absolute path plus the path the report prints."""
+    """The files one run will read, absolute path plus the path the report prints, and the rules that chose them."""
 
+    root: Path
     jobs: list[tuple[str, str]] = field(default_factory=list)
+    #: The `--paths` restriction, resolved; empty for the whole root.
+    selected: list[Path] = field(default_factory=list)
+    excluded: GitIgnoreSpec | None = None
+    #: The root whose ignore files the walk honoured too (`zemble.lane.mirrored_root`).
+    mirrored: Path | None = None
+
+    def refusal(self, path: Path, relative: str, size: int) -> str | None:
+        """Return why a file the walk yields is not read, or None when it is."""
+        # A gitignore negation naming a file (`!README.md`) lets the walk yield it whatever its extension; with no
+        # profile it is not code, never a failed extraction.
+        if profile_for(path) is None:
+            return "it is in no language the clone scan reads"
+        if self.selected and not any(_is_under(path, choice) for choice in self.selected):
+            return "it lies outside the paths this run was restricted to"
+        if self.excluded is not None and self.excluded.match_file(relative):
+            return "an exclude pattern of this run names it"
+        if size > _MAX_FILE_BYTES:
+            return f"it is larger than {_MAX_FILE_BYTES:,} bytes"
+        return None
+
+    def why_left_out(self, relative: str) -> str:
+        """Return why this scan holds no file at a root-relative path."""
+        path = self.root / relative
+        ignored = ignored_at(self.root, relative, mirrored_root=self.mirrored)
+        if ignored is not None:
+            return ignored.why
+        try:
+            size = path.stat().st_size
+        except OSError:
+            return "there is no such file"
+        return self.refusal(path, relative, size) or "the walk did not reach it (a symbolic link, or written since)"
 
 
 @dataclass
@@ -150,23 +183,16 @@ def _scan(root: Path, paths: Sequence[str], exclude: Sequence[str] = ()) -> _Sca
     leaves its compiled bundles under a new `.zenit-dev/runs/<time>/`, so each push extracted them again (869,438 of
     1,050,810 units, 270 of 439 s) and bought the vectors of their bodies (2026-12-22).
     """
-    scan = _Scan()
-    selected = _selected_paths(root, paths)
-    excluded = compile_ignore(exclude)
     base = lane_base(root)
-    mirrored = mirrored_root(root, base) if base is not None else None
-    for walked in walk_entries(root, extensions=supported_extensions(), mirrored_root=mirrored):
-        # A gitignore negation naming a file (`!README.md`) lets the walk yield it whatever its extension; with no
-        # profile it is not code, never a failed extraction.
-        if profile_for(walked.path) is None:
-            continue
-        if selected and not any(_is_under(walked.path, choice) for choice in selected):
-            continue
-        if excluded is not None and excluded.match_file(walked.relative_path):
-            continue
-        if walked.stat.st_size > _MAX_FILE_BYTES:
-            continue
-        scan.jobs.append((str(walked.path), walked.relative_path))
+    scan = _Scan(
+        root=root,
+        selected=_selected_paths(root, paths),
+        excluded=compile_ignore(exclude),
+        mirrored=mirrored_root(root, base) if base is not None else None,
+    )
+    for walked in walk_entries(root, extensions=supported_extensions(), mirrored_root=scan.mirrored):
+        if scan.refusal(walked.path, walked.relative_path, walked.stat.st_size) is None:
+            scan.jobs.append((str(walked.path), walked.relative_path))
     scan.jobs.sort(key=lambda job: job[1])
     return scan
 
@@ -1021,22 +1047,25 @@ def _repeated(column: np.ndarray, in_focus: np.ndarray) -> np.ndarray:
     return values[counts >= 2]
 
 
-def _focus_files(root: Path, focus: Sequence[str], scan: _Scan) -> tuple[set[str], list[str]]:
+def _focus_files(root: Path, focus: Sequence[str], scan: _Scan) -> tuple[set[str], dict[str, str]]:
     """The scanned files under the focus paths, matched by root-relative prefix (a workspace has 10k+ files).
 
-    :return: Those files, and the files the focus names that the scan left out: ignored, too large, or no code.
+    :return: Those files, and why each path the focus names is not among them. Every named path that is no folder
+        is in one of the two, so a path in neither list was never named.
     """
     prefixes = []
-    left_out = []
+    left_out: dict[str, str] = {}
     scanned = {relative for _, relative in scan.jobs}
     for choice in _selected_paths(root, focus):
         if choice == root:
-            return scanned, []
-        relative = choice.relative_to(root).as_posix() if root in choice.parents else str(choice)
-        if root in choice.parents:
-            prefixes.append(relative)
-        if relative not in scanned and choice.is_file():
-            left_out.append(relative)
+            return scanned, {}
+        if root not in choice.parents:
+            left_out[str(choice)] = "it lies outside the scanned root"
+            continue
+        relative = choice.relative_to(root).as_posix()
+        prefixes.append(relative)
+        if relative not in scanned and not choice.is_dir():
+            left_out[relative] = scan.why_left_out(relative)
     exact = set(prefixes)
     under = tuple(f"{prefix}/" for prefix in prefixes)
     return {relative for relative in scanned if relative in exact or relative.startswith(under)}, left_out
@@ -1070,7 +1099,8 @@ def _focused_run(root: Path, options: DupeOptions, embedder: Embedder | None) ->
         found.unit_paths.extend(_unit_paths(extraction))
         sites, settings = extraction.sites, extraction.settings
     assert found is not None, "a run asks for at least one kind"
-    found.report.unread_focus = sorted({*left_out, *focus.intersection(found.failed)})
+    unparsed = dict.fromkeys(focus.intersection(found.failed), "zemble could not parse it")
+    found.report.unread_focus = dict(sorted({**left_out, **unparsed}.items()))
     if options.keep_units:
         settings = settings or ShapeSettings.load(root)[0]
         found.report.shaped = _unfrozen(_focus_shaped(options, scan, focus), settings)

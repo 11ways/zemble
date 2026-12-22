@@ -1995,6 +1995,30 @@ def test_a_focused_run_reads_the_unit_index(tmp_path: Path) -> None:
     assert _wire(gone.classes) == _wire(cold.classes), "step 4: the deleted copy is gone again"
 
 
+def test_a_whole_walk_deletes_the_unit_index_of_a_version_nobody_ran_for_a_week(tmp_path: Path) -> None:
+    """Each version keeps its rows in a file of its own, so what an upgrade leaves behind gives its disk space back."""
+    import os
+    import time
+
+    from zemble.dedup.unitcache import index_file_name, root_cache_folder
+
+    workspace = _focus_workspace(tmp_path)
+    options = DupeOptions(kinds=(CloneKind.EXACT,), focus=("src/LogicA.java",))
+    find_duplication(workspace, options)
+    folder = root_cache_folder(workspace)
+    recent, old = folder / "dupes-units-aaaaaaaaaaaa.sqlite", folder / "dupes-units-bbbbbbbbbbbb.sqlite"
+    recent.write_bytes(b"x")
+    old.write_bytes(b"x")
+    old.with_name(f"{old.name}-wal").write_bytes(b"x")
+    week_ago = time.time() - 8 * 86400
+    os.utime(old, (week_ago, week_ago))
+    with old.open("rb"):
+        find_duplication(workspace, options)
+        assert old.exists(), "a version another process has open is still run"
+    find_duplication(workspace, options)
+    assert sorted(path.name for path in folder.glob("dupes-units*")) == sorted([index_file_name(), recent.name])
+
+
 def test_a_focused_run_names_the_focus_files_it_did_not_read(tmp_path: Path) -> None:
     """An ignored file yields no class, which must not read as "it copies nothing": the report says it did not look."""
     workspace = _focus_workspace(tmp_path)
@@ -2002,13 +2026,28 @@ def test_a_focused_run_names_the_focus_files_it_did_not_read(tmp_path: Path) -> 
     copy.parent.mkdir()
     copy.write_text((workspace / "src" / "LogicA.java").read_text())
     options = DupeOptions(kinds=(CloneKind.EXACT,), focus=("src/generated/Copy.java", "src/LogicA.java"))
-    assert find_duplication(workspace, options).unread_focus == [], "setup: both files are read"
+    assert find_duplication(workspace, options).unread_focus == {}, "setup: both files are read"
     (workspace / ".zembleignore").write_text("generated/\n")
 
     report = find_duplication(workspace, options)
-    assert report.unread_focus == ["src/generated/Copy.java"], "the ignored one is named, the read one is not"
-    assert report.to_dict()["unread_focus"] == ["src/generated/Copy.java"], "on the wire too"
-    assert "not read" in format_report(report) and "src/generated/Copy.java" in format_report(report), "and in the text"
+    assert list(report.unread_focus) == ["src/generated/Copy.java"], "the ignored one is named, the read one is not"
+    why = report.unread_focus["src/generated/Copy.java"]
+    assert "`generated/`" in why and str(workspace / ".zembleignore") in why, f"with the line that left it out: {why}"
+    wire = report.to_dict()
+    assert (wire["unread_focus"], wire["unread_reasons"]) == (["src/generated/Copy.java"], report.unread_focus), "wire"
+    assert "not read" in format_report(report) and why in format_report(report), "and in the text"
+
+    # Every other way a named file ends up unread is named with its own reason; the read one never is.
+    (workspace / ".zembleignore").unlink()
+    (workspace / "src" / "Huge.java").write_text("// " + "x" * 2_000_001)
+    (workspace / "src" / "notes.txt").write_text("no code")
+    names = ("src/Huge.java", "src/notes.txt", "src/Gone.java", "src/generated/Copy.java", "src/LogicA.java")
+    options = DupeOptions(kinds=(CloneKind.EXACT,), focus=names, exclude=("generated/",))
+    unread = find_duplication(workspace, options).unread_focus
+    expected = {"src/Huge.java": "larger", "src/notes.txt": "language", "src/Gone.java": "no such file"}
+    expected["src/generated/Copy.java"] = "exclude pattern"
+    assert unread.keys() == expected.keys(), unread
+    assert all(word in unread[path] for path, word in expected.items()), unread
 
 
 def test_a_focused_run_parses_its_misses_first(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2084,7 +2123,7 @@ def test_a_pool_never_starts_more_workers_than_batches(monkeypatch: pytest.Monke
 def test_a_lanes_focused_run_reads_its_bases_unit_index(tmp_path: Path) -> None:
     """A lane parses only the files it changed: the base's rows answer the rest, whichever root extracted them."""
     from tests.conftest import git
-    from zemble.dedup.unitcache import INDEX_FILE_NAME, root_cache_folder
+    from zemble.dedup.unitcache import index_file_name, root_cache_folder
 
     base = (tmp_path / "ws").resolve()
     repo = base / "alpha"
@@ -2097,7 +2136,7 @@ def test_a_lanes_focused_run_reads_its_bases_unit_index(tmp_path: Path) -> None:
     git(repo, "commit", "-q", "-m", "initial")
     focus = ("alpha/src/LogicA.java",)
     options = DupeOptions(kinds=tuple(CloneKind), logic_threshold=0.5, focus=focus)
-    base_index = root_cache_folder(base) / INDEX_FILE_NAME
+    base_index = root_cache_folder(base) / index_file_name()
 
     def extracted(report) -> str:
         return next(note for note in report.notes if note.startswith("focus:"))

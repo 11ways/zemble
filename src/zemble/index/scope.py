@@ -16,7 +16,7 @@ from pathlib import Path
 
 from zemble.embedding.base import Embedder
 from zemble.embedding.pricing import CONFIRM_ENV, confirmed, embedder_family, remedies
-from zemble.index.file_walker import _DEFAULT_IGNORED_DIRS, ignored_prefix, walk_entries
+from zemble.index.file_walker import _DEFAULT_IGNORED_DIRS, TrackedSource, ignored_prefix, walk_entries
 from zemble.index.files import MAX_FILE_BYTES, get_extensions
 from zemble.refusal import Refused
 from zemble.types import ContentType
@@ -265,6 +265,7 @@ def changed_indexed_paths(
     extensions = {extension.lower() for extension in get_extensions(tuple(content))}
     root_for_paths = display_root if display_root is not None else root
     ignore = list(exclude)
+    tracked = TrackedSource(root)
     selected: dict[str, Path] = {}
     for candidate in changed:
         try:
@@ -272,7 +273,9 @@ def changed_indexed_paths(
             relative = candidate.relative_to(root).as_posix()
         except ValueError:
             continue
-        if candidate.suffix.lower() not in extensions or ignored_prefix(root, relative, ignore) is not None:
+        if candidate.suffix.lower() not in extensions:
+            continue
+        if ignored_prefix(root, relative, ignore, tracked=tracked) is not None:
             continue
         selected[indexed_path] = candidate
     return selected

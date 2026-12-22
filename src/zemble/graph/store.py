@@ -55,7 +55,7 @@ from zemble.graph.lookup import (
 )
 from zemble.graph.model import Edge, EdgeKind, Resolution, Symbol
 from zemble.graph.resolve import Resolver
-from zemble.index.file_walker import ignored_prefix, walk_entries
+from zemble.index.file_walker import TrackedSource, ignored_prefix, walk_entries
 from zemble.index.files import detect_language, get_extensions
 from zemble.lane import Lane, LaneComparer, find_lane, lane_scope, mirrored_root
 from zemble.languages.catalog import SPECS
@@ -1471,12 +1471,15 @@ def _scan_changed(
     """
     scan = _Scan()
     named: dict[str, Path] = {}
+    tracked = TrackedSource(root)
     for candidate in changed:
         try:
             relative = candidate.relative_to(root).as_posix()
         except ValueError:
             continue
-        if extractor_for(candidate) is not None and ignored_prefix(root, relative, mirrored_root=mirrored_root) is None:
+        if extractor_for(candidate) is not None and (
+            ignored_prefix(root, relative, mirrored_root=mirrored_root, tracked=tracked) is None
+        ):
             named[relative] = candidate
 
     for relative, stamp in stored.items():

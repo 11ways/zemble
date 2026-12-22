@@ -405,6 +405,8 @@ async def test_a_removed_lane_is_evicted_with_one_info_line_and_leaves_no_graph_
 
 def test_prune_names_folders_by_marker_or_by_the_daemon_log(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A key folder whose stores do not name their root is pruned once its marker or the logs name a gone root."""
+    from zemble.dedup.unitcache import index_file_name
+
     cache = tmp_path / "cache"
     cache.mkdir()
     live = tmp_path / "live"
@@ -412,22 +414,22 @@ def test_prune_names_folders_by_marker_or_by_the_daemon_log(tmp_path: Path, monk
     gone_marked, gone_logged = str(tmp_path / "gone-marked"), str(tmp_path / "gone-logged")
     for root in (gone_marked, gone_logged, str(live)):
         (cache / cache_key(root)).mkdir()
-        (cache / cache_key(root) / "dupes-units.sqlite").write_bytes(b"x")
+        (cache / cache_key(root) / index_file_name()).write_bytes(b"x")
     mark_root(cache / cache_key(gone_marked), gone_marked)
     mark_root(cache / cache_key(str(live)), str(live))
     (cache / "daemon.log").write_text(f"INFO zemble.daemon.server: watching {gone_logged} (299 extensions)\n")
     unnamed_old, unnamed_new, unnamed_hours = cache / ("a" * 64), cache / ("b" * 64), cache / ("c" * 64)
     for folder in (unnamed_old, unnamed_new, unnamed_hours):
         folder.mkdir()
-        (folder / "dupes-units.sqlite").write_bytes(b"x")
+        (folder / index_file_name()).write_bytes(b"x")
     long_ago = time.time() - 40 * 86400
-    os.utime(unnamed_old / "dupes-units.sqlite", (long_ago, long_ago))
+    os.utime(unnamed_old / index_file_name(), (long_ago, long_ago))
     os.utime(unnamed_old, (long_ago, long_ago))
     # A graph folder holding no graph names nothing either; two hours unwritten is long enough for nothing to write it.
     (unnamed_hours / "index").mkdir()
     (unnamed_hours / "index" / "graph.lock").write_bytes(b"")
     hours_ago = time.time() - 2 * 3600
-    for path in (unnamed_hours / "dupes-units.sqlite", unnamed_hours / "index" / "graph.lock", unnamed_hours):
+    for path in (unnamed_hours / index_file_name(), unnamed_hours / "index" / "graph.lock", unnamed_hours):
         os.utime(path, (hours_ago, hours_ago))
     found = {orphan.detail or orphan.target.name: orphan.kind for orphan in find_orphans(cache)}
     assert found == {
@@ -475,7 +477,7 @@ def test_a_query_stops_waiting_for_a_busy_daemon(monkeypatch: pytest.MonkeyPatch
 
 def test_a_lanes_unit_index_reads_its_bases_rows_and_keeps_only_its_delta(workspace: Path) -> None:
     """A lane's first focused dupes extracts only what the base's unit index lacks (2026-10-29: 6+ minutes cold)."""
-    from zemble.dedup.unitcache import INDEX_FILE_NAME, FileRow, UnitIndex, root_cache_folder
+    from zemble.dedup.unitcache import FileRow, UnitIndex, index_file_name, root_cache_folder
 
     # 1. The base holds rows for two files; a lane mirrors the base's layout.
     base = UnitIndex(workspace, "sig")
@@ -486,7 +488,7 @@ def test_a_lanes_unit_index_reads_its_bases_rows_and_keeps_only_its_delta(worksp
         ]
     )
     base.close()
-    base_bytes = (root_cache_folder(workspace) / INDEX_FILE_NAME).read_bytes()
+    base_bytes = (root_cache_folder(workspace) / index_file_name()).read_bytes()
     lane = _lane(workspace, "lane-units")
 
     # 2. The lane takes the base's row of an unchanged file, and none of a file it edited.
@@ -501,7 +503,7 @@ def test_a_lanes_unit_index_reads_its_bases_rows_and_keeps_only_its_delta(worksp
         "alpha/src/shared.py",
     ]
     index.close()
-    assert (root_cache_folder(workspace) / INDEX_FILE_NAME).read_bytes() == base_bytes, "the base is read-only"
+    assert (root_cache_folder(workspace) / index_file_name()).read_bytes() == base_bytes, "the base is read-only"
 
     # 4. A root outside every lane reads only its own rows.
     assert UnitIndex(workspace, "sig").load({"alpha/src/edited.py": "d-edited"}) == {}

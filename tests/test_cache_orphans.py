@@ -123,6 +123,14 @@ def test_clear_orphans_finds_every_kind_and_removes_only_those(
     reader = connect(str(live_ws))
     build_graph(str(live_ws), force=True)
     reader.close()
+    # The clone-report index of another zemble version, and the shared file of the versions before each had its own;
+    # this version's stays.
+    from zemble.dedup.unitcache import UnitIndex, index_file_name
+
+    units = graph_folder(str(live_ws)).parent
+    UnitIndex(live_ws, "signature").close()
+    for name in ("dupes-units.sqlite", "dupes-units-0123456789ab.sqlite", "dupes-units-0123456789ab.sqlite-wal"):
+        (units / name).write_bytes(b"x" * 1024)
 
     # 3. The scan names each orphan with its kind, and nothing live.
     found = {(orphan.kind, orphan.target) for orphan in find_orphans(cache)}
@@ -135,19 +143,29 @@ def test_clear_orphans_finds_every_kind_and_removes_only_those(
         (OrphanKind.STAGING_LEFTOVER, dead_staging),
         (OrphanKind.GRAPH_ROOT_GONE, dead_graph),
         (OrphanKind.RETIRED_GRAPH, graph_folder(str(live_ws))),
-    }, "step 3: exactly the eight orphans"
+        (OrphanKind.RETIRED_UNITS, units),
+    }, "step 3: exactly the nine orphans"
 
     # 4. A dry run prints each with its size and a total, and deletes nothing.
     out = _clear(monkeypatch, capsys, "--dry-run")
-    assert out.count("Would clear") == 8 and "MB)" in out and "Would free" in out, f"step 4: sized listing: {out}"
+    assert out.count("Would clear") == 9 and "MB)" in out and "Would free" in out, f"step 4: sized listing: {out}"
     assert gone_index.exists() and unused.path.exists() and leftover.exists(), "step 4: nothing deleted"
 
-    # 5. The real run removes the eight and keeps every live entry.
+    # 5. The real run removes the nine and keeps every live entry; what a process has open is kept and named.
+    with (units / "dupes-units-0123456789ab.sqlite").open("rb"):
+        assert "Kept clone-report index of another zemble version" in _clear(
+            monkeypatch, capsys, "--max-age-days", "999"
+        )
+    _index(cache, excluded_key, str(gone_root), exclude=["build/"])
     out = _clear(monkeypatch, capsys)
     assert f"Cleared orphaned index for `{gone_root}`" in out, f"step 5: the familiar line for a gone root: {out}"
     assert not gone_index.exists() and not stale_url.exists() and not dead_graph.exists(), "step 5: folders gone"
     assert not unused.path.exists() and not leftover.exists(), "step 5: files gone"
     assert not dead_staging.exists() and not dead_builder.exists(), "step 5: a dead build's leftovers gone"
+    left = sorted(path.name for path in units.glob("dupes-units*"))
+    assert left == [index_file_name()], (
+        f"step 5: THE ASSERTION -- another version's rows are gone with their file: {left}"
+    )
     assert live_staging.exists(), "step 5: a running build's staging folder stays"
     assert [name for name in os.listdir(graph_folder(str(live_ws))) if name.endswith(".sqlite")] == [
         "graph-2.sqlite"

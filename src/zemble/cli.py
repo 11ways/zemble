@@ -779,7 +779,8 @@ def _build_parser() -> argparse.ArgumentParser:
         choices=list(get_args(_CLEAR_CHOICE)),
         help=(
             "Type of cache to clear. `orphans` removes entries nothing reads again (roots gone, stale git-URL "
-            "indexes, unused embedder files, retired graph versions, temp leftovers); `gone` only the caches of "
+            "indexes, unused embedder files, the graphs and clone-report indexes of other zemble versions, temp "
+            "leftovers); `gone` only the caches of "
             "roots that no longer exist (removed lanes), which the daemon prunes itself every few hours; "
             "`embeddings` sweeps vectors no index references and VACUUMs."
         ),

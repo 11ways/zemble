@@ -238,7 +238,8 @@ answer nothing and an index load on another thread stalled. The worker writes on
 line per relevant change set, and a `ready` line once every watch exists. Events are filtered
 through the *file walker's own* ignore rules: the same `.gitignore`/`.zembleignore`
 loader, the same default ignored directories, the same extension set (plus `.java`,
-so the symbol graph stays fresh). A watcher that disagreed with the indexer about
+so the symbol graph stays fresh), and the same exception for source git tracks below `src`
+(`TrackedSource`). A watcher that disagreed with the indexer about
 what a source file is would either rebuild on noise or miss edits. The filter runs in the
 worker after each yield, not as watchfiles' `watch_filter`: watchfiles yields nothing while
 every change is filtered out, so a tree whose ignored files never stop changing (build

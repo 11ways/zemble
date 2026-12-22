@@ -42,7 +42,7 @@ from zemble.graph.model import (
     SymbolKind,
 )
 from zemble.graph.signature import same_parameters, simple_type_name
-from zemble.index.file_walker import duplicate_tree_prefix, ignored_prefix, is_duplicate_worktree
+from zemble.index.file_walker import TrackedSource, duplicate_tree_prefix, ignored_prefix, is_duplicate_worktree
 
 logger = logging.getLogger(__name__)
 
@@ -1233,6 +1233,8 @@ class FactsOverlay:
     generated_mapped: int = 0
     #: Source path -> the prefix that keeps it out of the index, or "" when it is indexed.
     _ignored_prefixes: dict[str, str] = field(default_factory=dict, repr=False)
+    #: What git tracks below the root, asked once for all those source paths.
+    _tracked: TrackedSource | None = field(default=None, repr=False)
     #: Facts file -> the declared sources of it this overlay has already mapped. A build maps
     #: only the sources its targets need, so the rest keep the accounting the graph holds.
     mapped_sources: dict[str, set[str]] = field(default_factory=dict)
@@ -1282,7 +1284,8 @@ class FactsOverlay:
         """
         prefix = self._ignored_prefixes.get(source_path)
         if prefix is None:
-            prefix = ignored_prefix(self.root, source_path) or ""
+            self._tracked = self._tracked or TrackedSource(self.root)
+            prefix = ignored_prefix(self.root, source_path, tracked=self._tracked) or ""
             self._ignored_prefixes[source_path] = prefix
         if not prefix:
             return None

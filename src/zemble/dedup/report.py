@@ -53,7 +53,8 @@ def scan_notes(report: DupeReport) -> list[str]:
             "Nothing analyzed: check --paths/--exclude/ignore files."
         )
     if report.unread_focus:
-        notes.append(f"not read, so nothing here speaks for them: {', '.join(report.unread_focus)}")
+        unread = "; ".join(f"{path} ({why})" for path, why in report.unread_focus.items())
+        notes.append(f"not read, so nothing here speaks for them: {unread}")
     if report.failed_files:
         shown = ", ".join(report.failed_examples)
         more = "" if report.failed_files <= len(report.failed_examples) else ", ..."

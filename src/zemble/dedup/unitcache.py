@@ -10,6 +10,11 @@ whose hashes meet a focus hash is parsed again for its full units.
 AIDEV-NOTE: a row is valid for exactly one file content AND one extraction: the signature folds in
 the extraction options, the source of every module that decides a unit, and the grammar package
 versions, so an edited extractor or a grammar upgrade can never serve units it would not produce.
+
+AIDEV-NOTE: each version of that code has an index file of its own, so what an upgrade leaves behind goes with an
+unlink. In one shared file its rows (450 MB per version on the zenit workspace, as much again in its lanes) only became
+free pages, six versions grew it to 2.4 GB in a day, and the VACUUM that would shrink it needs that much disk again
+(2026-12-23, a quota that crashed servers).
 """
 
 from __future__ import annotations
@@ -19,6 +24,7 @@ import hashlib
 import json
 import pickle
 import sqlite3
+import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from importlib import metadata
@@ -27,16 +33,17 @@ from typing import TypeVar
 
 from zemble.dedup.model import Unit
 from zemble.embedding.cache import today
+from zemble.openfiles import held_open
 
-#: The index file inside the root's cache folder.
-INDEX_FILE_NAME = "dupes-units.sqlite"
+#: What every index file inside a root's cache folder is called, whatever version of the code wrote it.
+_INDEX_FILE_GLOB = "dupes-units*.sqlite"
 #: The folder, beside the index, holding the local mirror of the body vectors logic mode reads.
 VECTOR_FOLDER_NAME = "dupes-vectors"
 #: Bytes one unit's hashes take in a row: the exact and the alpha-renamed digest, 16 bytes each.
 HASH_BYTES = 32
 #: Packages whose version decides what a grammar parses a file into.
 _GRAMMAR_PACKAGES = ("tree-sitter", "semble-grammars")
-#: Days the rows of an extraction nobody ran (other options, older code) are kept.
+#: Days the rows of an extraction nobody ran (other options, another version of the code) are kept.
 UNUSED_SIGNATURE_DAYS = 7
 #: Seconds a writer waits for another process's transaction.
 _BUSY_TIMEOUT_SECONDS = 30.0
@@ -119,6 +126,39 @@ def extraction_signature(extract_options: Mapping[str, object]) -> str:
     return hashlib.blake2b(payload.encode(), digest_size=16).hexdigest()
 
 
+def index_file_name() -> str:
+    """Return the name of the index file this version of the code reads and writes."""
+    return f"dupes-units-{_code_fingerprint()[:12]}.sqlite"
+
+
+def retired_index_files(folder: Path) -> list[Path]:
+    """Return the index files in a root's cache folder that this version of the code never reads.
+
+    :param folder: The root's cache folder.
+    :return: Every other version's database, each followed by the `-wal` and `-shm` sqlite left beside it.
+    """
+    others = sorted(path for path in folder.glob(_INDEX_FILE_GLOB) if path.name != index_file_name())
+    return [file for path in others for file in _with_sidecars(path) if file.exists()]
+
+
+def _with_sidecars(path: Path) -> list[Path]:
+    """Return a sqlite file and the files sqlite keeps beside it."""
+    return [path, *(path.with_name(path.name + suffix) for suffix in ("-wal", "-shm"))]
+
+
+def _drop_unused_versions(folder: Path) -> None:
+    """Delete the index files of versions nobody ran for `UNUSED_SIGNATURE_DAYS`, unless a process holds one open."""
+    oldest = time.time() - UNUSED_SIGNATURE_DAYS * 86400
+    for path in retired_index_files(folder):
+        try:
+            unused = path.suffix == ".sqlite" and path.stat().st_mtime < oldest
+        except FileNotFoundError:
+            continue  # another process deleted it since the listing
+        if unused and not held_open(path):
+            for file in _with_sidecars(path):
+                file.unlink(missing_ok=True)
+
+
 def content_digest(data: bytes) -> str:
     """The digest a row is valid for."""
     return hashlib.blake2b(data, digest_size=16).hexdigest()
@@ -141,7 +181,7 @@ def lane_base(root: Path) -> Path | None:
     """
     from zemble.lane import find_lane
 
-    found = find_lane(root, lambda base: (root_cache_folder(Path(base)) / INDEX_FILE_NAME).is_file())
+    found = find_lane(root, lambda base: (root_cache_folder(Path(base)) / index_file_name()).is_file())
     if found is None:
         found = find_lane(root, lambda _base: True)
     if found is None or found[1] is not None:
@@ -155,7 +195,7 @@ def vector_mirror_folder(root: Path) -> Path:
 
 
 class UnitIndex:
-    """The sqlite file of one root's rows, for one extraction signature.
+    """The sqlite file of one root's rows for this version of the code, read for one extraction signature.
 
     AIDEV-NOTE: a lane root (a folder of worktrees of an indexed base, `zemble.lane`) also reads its base's
     rows: a row is valid for one path's exact content, and a lane keeps the base's layout, so a base row whose
@@ -243,7 +283,10 @@ class UnitIndex:
             base.close()
 
     def retain(self, paths: Iterable[str]) -> None:
-        """Drop this signature's rows of every file a whole-root walk no longer finds, and unused extractions."""
+        """Drop this signature's rows of every file a whole-root walk no longer finds, and unused extractions.
+
+        An unused option set's rows become free pages of this file; another version's file is deleted.
+        """
         with self._connection:
             self._connection.execute("CREATE TEMP TABLE IF NOT EXISTS walked (path TEXT PRIMARY KEY)")
             self._connection.execute("DELETE FROM walked")
@@ -256,6 +299,7 @@ class UnitIndex:
                 "DELETE FROM files WHERE signature IN (SELECT signature FROM signatures WHERE day < ?)", (stale,)
             )
             self._connection.execute("DELETE FROM signatures WHERE day < ?", (stale,))
+        _drop_unused_versions(self.path.parent)
 
 
 def _open_folder(root: Path) -> Path:
@@ -265,7 +309,7 @@ def _open_folder(root: Path) -> Path:
     from zemble.cache import mark_root
 
     mark_root(folder, str(root))
-    return folder / INDEX_FILE_NAME
+    return folder / index_file_name()
 
 
 def _connect(path: Path, signature: str) -> sqlite3.Connection:
@@ -330,13 +374,14 @@ def _write_rows(connection: sqlite3.Connection, signature: str, rows: Sequence[F
 
 __all__ = [
     "HASH_BYTES",
-    "INDEX_FILE_NAME",
     "VECTOR_FOLDER_NAME",
     "FileRow",
     "UnitIndex",
     "content_digest",
     "extraction_signature",
+    "index_file_name",
     "lane_base",
+    "retired_index_files",
     "root_cache_folder",
     "vector_mirror_folder",
 ]
