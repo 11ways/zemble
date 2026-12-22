@@ -28,7 +28,7 @@ from zemble.embedding.cache import (
     EmbeddingCache,
     today,
 )
-from zemble.embedding.gc import MIN_GRACE_DAYS, collect_embeddings, collect_unused
+from zemble.embedding.gc import MIN_GRACE_DAYS, collect_embeddings, collect_unused, collect_unused_daily
 from zemble.embedding.keys import cache_key, text_hash
 from zemble.embedding.server_cli import run_embed_server
 from zemble.index.chunk_store import save_chunks
@@ -256,6 +256,31 @@ def test_a_real_collection_sweeps_and_vacuums(tmp_path: Path) -> None:
     assert report.size_after is not None and report.size_after < report.size_before // 4, "step 2: the file shrank"
     wal = path.with_name(path.name + "-wal")
     assert not wal.exists() or wal.stat().st_size == 0, "step 2: no WAL left over"
+
+
+def test_a_sweep_that_finds_nothing_rewrites_nothing_and_runs_once_a_day(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A clone report sweeps its base's mirror after every run: only one with something to hand back may cost."""
+    cache = EmbeddingCache(_FAMILY, tmp_path)
+    cache.put_many([(text_hash(f"body {i}"), _DIMS, _vector()) for i in range(50)])
+    cache.close()
+    _set(cache.path, "UPDATE cache_meta SET value = ? WHERE key = ?", str(today() - 100), STAMPS_SINCE_KEY)
+
+    # 1. A sweep with nothing to delete does not VACUUM: that would only copy the whole file twice.
+    [nothing] = collect_unused(tmp_path, grace_days=MIN_GRACE_DAYS, dry_run=False)
+    assert (nothing.refused, nothing.swept, nothing.vacuumed) == (None, 0, False), "step 1: swept, nothing rewritten"
+
+    # 2. The daily sweep runs for real once, then not again that day.
+    [first] = collect_unused_daily(tmp_path, grace_days=MIN_GRACE_DAYS)
+    assert first.refused is None, "step 2: the first of the day sweeps"
+    assert collect_unused_daily(tmp_path, grace_days=MIN_GRACE_DAYS) == [], "step 2: the second does nothing"
+
+    # 3. Another grace period, or another day, is another sweep; what went unused meanwhile goes with it.
+    assert collect_unused_daily(tmp_path, grace_days=MIN_GRACE_DAYS + 1), "step 3: a different question"
+    monkeypatch.setattr("zemble.embedding.gc.today", lambda: today() + MIN_GRACE_DAYS + 1)
+    [later] = collect_unused_daily(tmp_path, grace_days=MIN_GRACE_DAYS)
+    assert (later.swept, later.vacuumed) == (50, True), "step 3: days later the unused vectors go, and their space"
 
 
 def test_a_disk_without_room_for_vacuum_keeps_the_sweep_and_skips_vacuum(

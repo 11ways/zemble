@@ -70,14 +70,15 @@ class _HeldWriter:
         self.result: list[object] = []
         original = store._resolve_pass
 
-        def held(connection: sqlite3.Connection, *args, **kwargs) -> None:
-            original(connection, *args, **kwargs)
+        def held(connection: sqlite3.Connection, *args, **kwargs) -> object:
+            resolved = original(connection, *args, **kwargs)
             connection.executemany(
                 "INSERT INTO meta (key, value) VALUES (?, ?)", [(f"pad{i}", "x" * 1000) for i in range(_PADDING_ROWS)]
             )
             self.writing.set()
             assert self.release.wait(60), "the test never released the writer"
             connection.execute("DELETE FROM meta WHERE key LIKE 'pad%'")
+            return resolved
 
         monkeypatch.setattr(store, "_resolve_pass", held)
         self.thread = threading.Thread(target=lambda: self.result.append(run()), daemon=True)

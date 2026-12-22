@@ -32,16 +32,20 @@ from zemble.dedup.unitcache import (
     UnitIndex,
     content_digest,
     extraction_signature,
+    lane_base,
     vector_mirror_folder,
 )
 from zemble.dedup.units import FileUnits, extract_file
 from zemble.dedup.vocabulary import vocabulary_classes
 from zemble.embedding.base import Embedder
 from zemble.home.config import ConfigError, HomeConfig
-from zemble.index.file_walker import compile_ignore, walk_files
+from zemble.index.file_walker import compile_ignore, walk_entries
+from zemble.lane import mirrored_root
 from zemble.parallel import pool_context, pooled
 
 _WORKER_CHUNK = 60
+#: Batches each worker gets at least, when there are files for them: what evens out big files lying together.
+_BATCHES_PER_WORKER = 8
 #: One file's full extraction: its root-relative path, content digest ("" unreadable) and units (None failed).
 _Extracted = tuple[str, str, FileUnits | None]
 _Result = TypeVar("_Result")
@@ -139,25 +143,30 @@ def _selected_paths(root: Path, paths: Sequence[str]) -> list[Path]:
 
 
 def _scan(root: Path, paths: Sequence[str], exclude: Sequence[str] = ()) -> _Scan:
-    """Walk the workspace for supported files, honouring a path restriction and exclude patterns."""
+    """Walk the workspace for supported files, honouring a path restriction and exclude patterns.
+
+    AIDEV-NOTE: a lane root is no checkout and has no ignore files, so its base's apply, as they do to its index and
+    graph (`zemble.lane.mirrored_root`). Without them a lane's run state was compared as code: every dev-server run
+    leaves its compiled bundles under a new `.zenit-dev/runs/<time>/`, so each push extracted them again (869,438 of
+    1,050,810 units, 270 of 439 s) and bought the vectors of their bodies (2026-12-22).
+    """
     scan = _Scan()
     selected = _selected_paths(root, paths)
     excluded = compile_ignore(exclude)
-    for file_path in walk_files(root, extensions=supported_extensions()):
+    base = lane_base(root)
+    mirrored = mirrored_root(root, base) if base is not None else None
+    for walked in walk_entries(root, extensions=supported_extensions(), mirrored_root=mirrored):
         # A gitignore negation naming a file (`!README.md`) lets the walk yield it whatever its extension; with no
         # profile it is not code, never a failed extraction.
-        if profile_for(file_path) is None:
+        if profile_for(walked.path) is None:
             continue
-        if selected and not any(_is_under(file_path, choice) for choice in selected):
+        if selected and not any(_is_under(walked.path, choice) for choice in selected):
             continue
-        if excluded is not None and excluded.match_file(file_path.relative_to(root).as_posix()):
+        if excluded is not None and excluded.match_file(walked.relative_path):
             continue
-        try:
-            if file_path.stat().st_size > _MAX_FILE_BYTES:
-                continue
-        except OSError:
+        if walked.stat.st_size > _MAX_FILE_BYTES:
             continue
-        scan.jobs.append((str(file_path), file_path.relative_to(root).as_posix()))
+        scan.jobs.append((str(walked.path), walked.relative_path))
     scan.jobs.sort(key=lambda job: job[1])
     return scan
 
@@ -238,8 +247,9 @@ def _run_batches(
 ) -> Iterator[_Result]:
     """Run a worker entry point over the files, in processes when there is more than one batch, in job order."""
     count = workers if workers is not None else min(os.cpu_count() or 1, 8)
-    # A handful of files (a focus, the files sharing its hashes) is still spread over every worker.
-    batches = list(_batches(jobs, max(1, min(_WORKER_CHUNK, -(-len(jobs) // count)))))
+    # A handful of files (a focus, the files sharing its hashes) is still spread over every worker, and in batches
+    # small enough that one worker is not left alone with the big files of a neighbourhood.
+    batches = list(_batches(jobs, max(1, min(_WORKER_CHUNK, -(-len(jobs) // (count * _BATCHES_PER_WORKER))))))
     context = pool_context() if count > 1 and len(batches) > 1 else None
     if context is None:
         # No start method is safe here (see zemble.parallel): extract in this process.
@@ -559,10 +569,10 @@ def _text_vectors(
     finally:
         mirror.cache.close()
     if oversized:
-        from zemble.embedding.gc import MIN_GRACE_DAYS, collect_unused
+        from zemble.embedding.gc import MIN_GRACE_DAYS, collect_unused_daily
 
         # Every vector this run read now has a fresh stamp, so the shortest accepted grace keeps them all.
-        collect_unused(folder, grace_days=MIN_GRACE_DAYS, dry_run=False)
+        collect_unused_daily(folder, grace_days=MIN_GRACE_DAYS)
     return _BodyVectors(vectors, embedder.model_id, time.perf_counter() - started, len(missing))
 
 
@@ -818,6 +828,8 @@ class _Found:
     classes: list[CloneClass]
     #: Root-relative paths of every file that produced a unit: where ignore files are looked for.
     unit_paths: list[str]
+    #: The scanned files whose extraction failed.
+    failed: list[str] = field(default_factory=list)
 
 
 def _whole_run(root: Path, options: DupeOptions, embedder: Embedder | None) -> _Found:
@@ -960,7 +972,7 @@ def _literal_universe(
     owner = np.repeat(np.arange(len(rows)), [row.unit_count for row in rows])
     in_focus = np.array([row.path in focus for row in rows])[owner]
     exact, renamed = _repeated(table["exact"], in_focus), _repeated(table["renamed"], in_focus)
-    hit = np.isin(table["exact"], exact) | np.isin(table["renamed"], renamed)
+    hit = _among(table["exact"], exact) | _among(table["renamed"], renamed)
     jobs = [(str(root / rows[index].path), rows[index].path) for index in np.unique(owner[hit]).tolist()]
     exact_hex, renamed_hex = _hex_digests(exact), _hex_digests(renamed)
     return [
@@ -980,24 +992,54 @@ def _hex_digests(values: np.ndarray) -> set[str]:
     return {value.ljust(_HASH_DTYPE["exact"].itemsize, b"\0").hex() for value in values.tolist()}
 
 
+def _among(column: np.ndarray, wanted: np.ndarray) -> np.ndarray:
+    """Whether each digest of a column is one of a few wanted ones, given sorted and unique.
+
+    `np.isin` sorts the whole column (3.7M digests) to look a handful up; the first eight bytes of a digest
+    decide nearly every row instead, and only the rows they let through are compared whole.
+    """
+    found = np.zeros(len(column), dtype=bool)
+    if len(wanted) == 0:
+        return found
+    heads = np.unique(_head(wanted))
+    head = _head(column)
+    near = np.flatnonzero(heads[np.minimum(np.searchsorted(heads, head), len(heads) - 1)] == head)
+    found[near] = np.isin(column[near], wanted)
+    return found
+
+
+def _head(digests: np.ndarray) -> np.ndarray:
+    """The first eight bytes of each fixed-width digest as one integer."""
+    packed = np.ascontiguousarray(digests)
+    return packed.view(np.uint64).reshape(len(packed), -1)[:, 0]
+
+
 def _repeated(column: np.ndarray, in_focus: np.ndarray) -> np.ndarray:
     """The hashes a focus unit holds that occur at least twice in the whole column."""
-    shared = column[np.isin(column, np.unique(column[in_focus]))]
+    shared = column[_among(column, np.unique(column[in_focus]))]
     values, counts = np.unique(shared, return_counts=True)
     return values[counts >= 2]
 
 
-def _focus_files(root: Path, focus: Sequence[str], scan: _Scan) -> set[str]:
-    """The scanned files under the focus paths, matched by root-relative prefix (a workspace has 10k+ files)."""
+def _focus_files(root: Path, focus: Sequence[str], scan: _Scan) -> tuple[set[str], list[str]]:
+    """The scanned files under the focus paths, matched by root-relative prefix (a workspace has 10k+ files).
+
+    :return: Those files, and the files the focus names that the scan left out: ignored, too large, or no code.
+    """
     prefixes = []
+    left_out = []
+    scanned = {relative for _, relative in scan.jobs}
     for choice in _selected_paths(root, focus):
         if choice == root:
-            return {relative for _, relative in scan.jobs}
+            return scanned, []
+        relative = choice.relative_to(root).as_posix() if root in choice.parents else str(choice)
         if root in choice.parents:
-            prefixes.append(choice.relative_to(root).as_posix())
+            prefixes.append(relative)
+        if relative not in scanned and choice.is_file():
+            left_out.append(relative)
     exact = set(prefixes)
     under = tuple(f"{prefix}/" for prefix in prefixes)
-    return {relative for _, relative in scan.jobs if relative in exact or relative.startswith(under)}
+    return {relative for relative in scanned if relative in exact or relative.startswith(under)}, left_out
 
 
 def _focused_run(root: Path, options: DupeOptions, embedder: Embedder | None) -> _Found:
@@ -1008,7 +1050,7 @@ def _focused_run(root: Path, options: DupeOptions, embedder: Embedder | None) ->
     files' shaped bodies and the whole run's sites (a vocabulary is compared over the whole tree).
     """
     scan = _scan(root, options.paths, options.exclude)
-    focus = _focus_files(root, options.focus, scan)
+    focus, left_out = _focus_files(root, options.focus, scan)
     clone_kinds = any(kind.facts.indexed_focus for kind in options.kinds)
     found = _focused_clone_run(root, options, embedder, scan, focus) if clone_kinds else None
     shape_kinds = tuple(kind for kind in options.kinds if not kind.facts.indexed_focus)
@@ -1021,12 +1063,14 @@ def _focused_run(root: Path, options: DupeOptions, embedder: Embedder | None) ->
         if found is None:
             bodies = sum(unit.is_body for unit in extraction.units)
             report = _report(root, options, extraction.files, extraction.failed, len(extraction.units), bodies)
-            found = _Found(report, [], [])
+            found = _Found(report, [], [], extraction.failed)
         found.classes.extend(clone for clone in classes if _touches(clone, focus))
+        found.failed = [*found.failed, *extraction.failed]
         found.report.notes.extend(notes)
         found.unit_paths.extend(_unit_paths(extraction))
         sites, settings = extraction.sites, extraction.settings
     assert found is not None, "a run asks for at least one kind"
+    found.report.unread_focus = sorted({*left_out, *focus.intersection(found.failed)})
     if options.keep_units:
         settings = settings or ShapeSettings.load(root)[0]
         found.report.shaped = _unfrozen(_focus_shaped(options, scan, focus), settings)
@@ -1079,7 +1123,7 @@ def _focused_clone_run(
                 f"({vectors.fetched} not mirrored yet); from {len(chosen_bodies)} focus bodies the walk reached "
                 f"{reached} in {time.perf_counter() - started:.1f}s, {pairs} pair(s) survived the structural check"
             )
-    return _Found(report, classes, [row.path for row in rows if row.unit_count])
+    return _Found(report, classes, [row.path for row in rows if row.unit_count], indexed.failed)
 
 
 def find_duplication(

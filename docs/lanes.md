@@ -36,8 +36,8 @@ world the lane's edits resolve against, a reader hides them. Its first build wal
 stamps every file the comparer calls the base's with the base's stamp, and runs the ordinary
 build in two passes. The first extracts and resolves only the files the lane changed or added
 (removing the ones it deleted), from their source alone, and publishes: the lane answers with its
-edits from then on. The second re-resolves the files that wrote a name those moved and maps
-compiler facts; what it owes is recorded in the overlay first (`overlay_pending_names`), so a
+edits from then on. The second asks the edges that write a name those moved again, re-resolves
+the files where one answers differently ([graph.md](graph.md)) and maps compiler facts; what it owes is recorded in the overlay first (`overlay_pending_names`), so a
 worker stopped between the passes leaves the next refresh to finish it. A re-resolved base file
 whose edges come out exactly as the base's is left to the base (`restore_unchanged`), so the
 overlay keeps only rows that differ. What it then answers for the lane's checkouts is what a whole
@@ -47,7 +47,8 @@ sources keep their compiler facts. Out-of-scope callers are hidden, so a tally o
 sources counts the lane's own.
 
 An overlay speaks the base version's `refs` keys, so it is valid for one base version and one
-build of it. Once the base moved, the overlay still answers (or, its version retired, the base's
+build of it (`built_at`, which only a build that changed a row stamps: a daemon's first check of an
+unchanged base used to throw every lane's overlay away). Once the base moved, the overlay still answers (or, its version retired, the base's
 current graph does) and the daemon rebuilds it from scratch on the lane's next graph question.
 Until a lane's first overlay is published, the base's graph answers for the lane.
 
@@ -96,9 +97,13 @@ worker runs. Before is a8afb53 (copy the base whole, then the walking refresh).
 | `toolchain-waste`: build complete | 443.5 s | 205.4 s wall, 201.7 s CPU (2,815 dependents, 1,385 left to the base) |
 | `toolchain-waste`: lane store | 1,741 MB | 330 MB |
 
-The second pass costs what the base's own incremental refresh pays for the same edits: a lane
-that adds or removes a common name (`get`, `of`) makes thousands of files dependents. It runs after
-the lane already answers.
+The second pass costs what the base's own incremental refresh pays for the same edits. It runs after
+the lane already answers. The dependents of these two rows were every file writing a moved name; since
+2026-12-22 only those with an edge that answers differently are resolved (255 changed files: 344 s
+became 49 s, [graph.md](graph.md#measured)).
+
+The duplication report reads a lane as its index does: the base root's ignore files hold for the lane
+root, which has none of its own (`zemble.lane.mirrored_root`).
 
 The daemon log shows both passes of a lane's job: `graph refresh of <lane> (lane of <base>)
 published its first pass after <s>` when the lane starts answering with its edits, then the

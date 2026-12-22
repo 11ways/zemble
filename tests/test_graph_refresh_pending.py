@@ -186,6 +186,7 @@ async def test_a_graph_refresh_logs_its_start_end_and_failure(tmp_path: Path, mo
             "extracted_files": 3,
             "removed_files": 1,
             "reresolved_files": 7,
+            "asked_edges": 512,
             "compacted": False,
         },
     )
@@ -214,7 +215,7 @@ async def test_a_graph_refresh_logs_its_start_end_and_failure(tmp_path: Path, mo
         line.startswith(f"graph refresh of {root} started after") and "2 changed path(s)" in line for line in lines
     )
     finished = next(line for line in lines if "finished in" in line)
-    assert "3 of 12 file(s) re-extracted, 7 re-resolved, 1 removed" in finished, finished
+    assert "3 of 12 file(s) re-extracted, 7 re-resolved, 1 removed; 512 edge(s) of other files" in finished, finished
 
     # 2. A failed one: at WARNING, with the worker's reason.
     caplog.clear()

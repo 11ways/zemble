@@ -19,14 +19,17 @@ def architectural_candidates(
     seen = set()
     unreadable = []
     for file in files:
+        problem: list[dict[str, str]] = []
+        text = _read_source(root / file, problem)
+        # Documentary migrations are explicit architectural evidence, not literal equality. The text is asked first:
+        # nearly no file holds one, and decoding the symbols of every file was most of the scan.
+        if text is not None and "deprecated" not in text.lower():
+            continue
         symbols = graph.symbols_in_file(file)
         if not symbols:
             continue
-        text = _read_source(root / file, unreadable)
         if text is None:
-            continue
-        # Documentary migrations are explicit architectural evidence, not literal equality.
-        if "deprecated" not in text.lower():
+            unreadable.extend(problem)
             continue
         for symbol in symbols:
             for counterpart in counterparts(graph, root, symbol):

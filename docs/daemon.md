@@ -78,7 +78,7 @@ running.
 The graph jobs log every refresh at INFO on `zemble.daemon.graph_jobs`: `graph refresh of
 <root> started after <s> queued: <n> changed path(s)` (or `whole tree checked`), then
 `finished in <s> (worker <s>, peak <MiB>): <a> of <b> file(s) re-extracted, <c> re-resolved,
-<d> removed`, so "why was the graph behind" is answered by the log. A lane's job names its base
+<d> removed; <e> edge(s) of other files asked again`, so "why was the graph behind" is answered by the log. A lane's job names its base
 (`graph refresh of <lane> (lane of <base>) ...`), logs `published its first pass after <s>: ...;
 <n> moved name(s) owed to the second pass` the moment the lane answers with its own files, and its
 finish line adds what the second pass left to the base unchanged. The worker reports on stdout,
@@ -531,13 +531,13 @@ edge read back out of sqlite for one changed file - and it is what to attack nex
   stale until something else touches that file. `zemble daemon restart` is the way back
   to a known-good state: the next request loads the index through a full walk, which
   rebuilds it when any file is newer than it or the set of files moved.
-- **The symbol graph is still the slow half.** A one-file edit costs ~40 s of graph
-  refresh against a workspace this size, essentially all of it the resolve pass; the
+- **The symbol graph is still the slow half.** A one-file edit costs 1 to 8 s of graph
+  refresh against the zenit workspace, by how common the names it moves are; the
   index is ready in a quarter of a second. The graph refresh does not block queries
-  either, but it does compete with them for CPU. A pull is the expensive case: its changed
-  declarations re-resolve every file writing one of their names, in one process (1,580 of
-  2,049 files for a 235-file pull of protoblast, 19.9 s; the breakdown is in
-  [graph.md](graph.md#measured)), and a lookup naming nothing waits for it.
+  either, but it does compete with them for CPU. A pull is the expensive case: every edge
+  writing a name whose declarations it changed is asked again, in one process (49 s for a
+  lane of 255 changed files; [graph.md](graph.md#measured)), and a lookup naming nothing
+  waits for it.
 - **Symbol definitions are re-attached only when the rebuild is persisted.** The
   definition lookup is built at save time; between a rebuild and the next write-back
   (10 s throttle) a symbol query reranks with its own scan instead. Results are the

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from bisect import bisect_left
 from collections import Counter
+from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from hashlib import blake2b
@@ -45,6 +46,8 @@ _SET_KINDS = frozenset({SiteKind.SET, SiteKind.SWITCH})
 #: Tokens a rendering glues to their left neighbour, and those it glues their right neighbour to.
 _GLUE_LEFT = frozenset({".", ",", ";", ")", "]", "(", "::"})
 _GLUE_RIGHT = frozenset({".", "(", "[", "::", "@"})
+#: Bytes of a stream hash.
+HASH_DIGEST_BYTES = 16
 
 
 def _is_comment(node: Node) -> bool:
@@ -90,43 +93,48 @@ def _calls_and_literals(
         _calls_and_literals(child, source, profile, calls, literals)
 
 
+def _encoded(part: str) -> bytes:
+    """One token as a stream hash reads it."""
+    return part.encode("utf-8", "replace") + b"\x00"
+
+
 def _hash(parts: list[str]) -> str:
     """Hash a token stream into a short stable hex digest."""
-    digest = blake2b(digest_size=16)
-    for part in parts:
-        digest.update(part.encode("utf-8", "replace"))
-        digest.update(b"\x00")
-    return digest.hexdigest()
+    return blake2b(b"".join(map(_encoded, parts)), digest_size=HASH_DIGEST_BYTES).hexdigest()
 
 
-def _renamed_stream(tokens: list[tuple[str, str]], declared: frozenset[str], profile: LanguageProfile) -> list[str]:
-    """Replace declared identifiers by positional placeholders in first-seen order.
+def _locals(
+    tokens: list[tuple[str, str]], declared: frozenset[str], profile: LanguageProfile, previous: str = ""
+) -> Iterator[bool]:
+    """Tell for every token whether it is a declared identifier a renamed stream replaces.
 
     An identifier straight after a member separator is a MEMBER name, never a local, whatever
     it is spelled like: without that rule every `this.key = key;` run in every constructor
     normalizes to the same stream and constructors become one giant clone class. Zig leans on
     the same rule for `.enumLiteral`, `error.Foo` and struct field access.
 
-    :param tokens: The unit's (node type, text) token stream.
+    :param tokens: The (node type, text) token stream.
     :param declared: The names the unit declares.
     :param profile: The language whose separators decide what a member looks like.
-    :return: The normalized stream.
+    :param previous: The text of the token before the first one, "" when the stream starts here.
     """
-    placeholders: dict[str, str] = {}
-    stream: list[str] = []
-    previous = ""
     for node_type, text in tokens:
-        is_member = previous in profile.member_separators
+        yield node_type == "identifier" and text in declared and previous not in profile.member_separators
         previous = text
-        if node_type == "identifier" and text in declared and not is_member:
-            placeholder = placeholders.get(text)
-            if placeholder is None:
-                placeholder = f"${len(placeholders)}"
-                placeholders[text] = placeholder
-            stream.append(placeholder)
-        else:
-            stream.append(text)
-    return stream
+
+
+def _placeholder(name: str, placeholders: dict[str, str]) -> str:
+    """The positional placeholder of a declared name, numbered in first-seen order."""
+    return placeholders.setdefault(name, f"${len(placeholders)}")
+
+
+def _renamed_stream(tokens: list[tuple[str, str]], declared: frozenset[str], profile: LanguageProfile) -> list[str]:
+    """Replace declared identifiers (:func:`_locals`) by positional placeholders in first-seen order."""
+    placeholders: dict[str, str] = {}
+    return [
+        _placeholder(text, placeholders) if local else text
+        for (_, text), local in zip(tokens, _locals(tokens, declared, profile))
+    ]
 
 
 class HoledToken(NamedTuple):
@@ -273,6 +281,76 @@ def _blocks(node: Node, profile: LanguageProfile, out: list[Node]) -> None:
         _blocks(child, profile, out)
 
 
+@dataclass(frozen=True, slots=True)
+class _Statement:
+    """What the windows holding one statement read of it, taken from the tree once."""
+
+    start_line: int
+    end_line: int
+    token_count: int
+    #: The encoded token stream.
+    exact: bytes
+    #: The renamed stream as it reads after the statement before it: encoded runs, and each declared name as itself.
+    following: tuple[bytes | str, ...]
+    #: The same when no token comes before it in the window.
+    leading: tuple[bytes | str, ...]
+    skeleton: tuple[str, ...]
+    calls: frozenset[str]
+    literals: tuple[str, ...]
+
+
+def _renamed_runs(
+    tokens: list[tuple[str, str]], declared: frozenset[str], profile: LanguageProfile, previous: str
+) -> tuple[bytes | str, ...]:
+    """A renamed stream whose placeholders are still names: what no local takes part in is encoded already."""
+    runs: list[bytes | str] = []
+    fixed: list[bytes] = []
+    for (_, text), local in zip(tokens, _locals(tokens, declared, profile, previous)):
+        if not local:
+            fixed.append(_encoded(text))
+            continue
+        if fixed:
+            runs.append(b"".join(fixed))
+            fixed = []
+        runs.append(text)
+    if fixed:
+        runs.append(b"".join(fixed))
+    return tuple(runs)
+
+
+def _read_statements(
+    nodes: list[Node], source: bytes, profile: LanguageProfile, declared: frozenset[str]
+) -> list[_Statement]:
+    """Read each statement of a block for the windows that will hold it."""
+    statements: list[_Statement] = []
+    previous = ""
+    for node in nodes:
+        tokens: list[tuple[str, str]] = []
+        _leaves(node, source, tokens)
+        calls: list[str] = []
+        literals: list[str] = []
+        _calls_and_literals(node, source, profile, calls, literals)
+        leading = _renamed_runs(tokens, declared, profile, "")
+        statements.append(
+            _Statement(
+                start_line=node.start_point[0] + 1,
+                end_line=node.end_point[0] + 1,
+                token_count=len(tokens),
+                exact=b"".join(_encoded(text) for _, text in tokens),
+                following=_renamed_runs(tokens, declared, profile, previous)
+                if previous in profile.member_separators
+                else leading,
+                leading=leading,
+                skeleton=tuple(text for node_type, text in tokens if node_type in profile.control_keywords),
+                calls=frozenset(calls),
+                literals=tuple(literals),
+            )
+        )
+        if tokens:
+            previous = tokens[-1][1]
+    return statements
+
+
 def _window_units(
     body: Node,
     source: bytes,
@@ -285,80 +363,83 @@ def _window_units(
     min_statements: int,
     max_statements: int,
 ) -> list[Unit]:
-    """Build a unit for every window of consecutive statements inside a body."""
+    """Build a unit for every window of consecutive statements inside a body.
+
+    A window's own visibility is UNKNOWN: nothing can call a window.
+
+    AIDEV-NOTE: every window that starts at one statement is a prefix of the next longer one, so both stream hashes
+    grow by one statement per window and each statement is read from the tree once. Building every window on its own
+    hashed 15 times the tokens and read every call again: 54 CPU seconds for the 326 files of one updated lane
+    instead of 8, 2026-12-22.
+    """
     units: list[Unit] = []
     blocks: list[Node] = []
     _blocks(body, profile, blocks)
     for block in blocks:
-        statements = _statements(block)
-        if len(statements) < min_statements:
+        nodes = _statements(block)
+        if len(nodes) < min_statements:
             continue
-        token_runs = []
-        for statement in statements:
-            run: list[tuple[str, str]] = []
-            _leaves(statement, source, run)
-            token_runs.append(run)
-        for start in range(len(statements)):
-            for length in range(min_statements, min(max_statements, len(statements) - start) + 1):
-                if block is body and length == len(statements):
-                    continue  # identical to the body unit itself
-                window = statements[start : start + length]
-                tokens = [token for run in token_runs[start : start + length] for token in run]
-                if len(tokens) < min_tokens:
+        statements = _read_statements(nodes, source, profile, declared)
+        # A window of the whole body is identical to the body unit itself.
+        whole = len(statements) if block is body else 0
+        for start in range(len(statements) - min_statements + 1):
+            window = _GrowingWindow()
+            for length, statement in enumerate(statements[start : start + max_statements], 1):
+                window.add(statement)
+                if length < min_statements or length == whole or window.token_count < min_tokens:
                     continue
-                builder = _WindowBuilder(
-                    window, source, file_path, profile, name, declared, container_visibility, tokens
+                units.append(
+                    Unit(
+                        file_path=file_path,
+                        start_line=statements[start].start_line,
+                        end_line=statement.end_line,
+                        kind="window",
+                        name=name,
+                        token_count=window.token_count,
+                        exact_hash=window.exact.hexdigest(),
+                        renamed_hash=window.renamed.hexdigest(),
+                        skeleton=window.skeleton,
+                        calls=window.calls,
+                        literals=window.literals,
+                        visibility=Visibility.UNKNOWN,
+                        container_visibility=container_visibility,
+                    )
                 )
-                units.append(builder.build())
     return units
 
 
-class _WindowBuilder:
-    """Builds one window unit out of a run of consecutive statements."""
+class _GrowingWindow:
+    """The windows starting at one statement, grown statement by statement; its hashes are those of :func:`_hash`."""
 
-    def __init__(
-        self,
-        statements: list[Node],
-        source: bytes,
-        file_path: str,
-        profile: LanguageProfile,
-        name: str,
-        declared: frozenset[str],
-        container_visibility: Visibility,
-        tokens: list[tuple[str, str]],
-    ) -> None:
-        """Hold everything the window needs; :meth:`build` does the work."""
-        self.statements = statements
-        self.source = source
-        self.file_path = file_path
-        self.profile = profile
-        self.name = name
-        self.declared = declared
-        self.container_visibility = container_visibility
-        self.tokens = tokens
+    def __init__(self) -> None:
+        """Start before the first statement."""
+        self.token_count = 0
+        self.exact = blake2b(digest_size=HASH_DIGEST_BYTES)
+        self.renamed = blake2b(digest_size=HASH_DIGEST_BYTES)
+        self.skeleton: tuple[str, ...] = ()
+        self.calls: tuple[str, ...] = ()
+        self.literals: tuple[str, ...] = ()
+        self._called: frozenset[str] = frozenset()
+        self._placeholders: dict[str, str] = {}
 
-    def build(self) -> Unit:
-        """Assemble the window's unit, whose own visibility is UNKNOWN: nothing can call a window."""
-        calls: list[str] = []
-        literals: list[str] = []
-        for statement in self.statements:
-            _calls_and_literals(statement, self.source, self.profile, calls, literals)
-        skeleton = tuple(text for node_type, text in self.tokens if node_type in self.profile.control_keywords)
-        return Unit(
-            file_path=self.file_path,
-            start_line=self.statements[0].start_point[0] + 1,
-            end_line=self.statements[-1].end_point[0] + 1,
-            kind="window",
-            name=self.name,
-            token_count=len(self.tokens),
-            exact_hash=_hash([text for _, text in self.tokens]),
-            renamed_hash=_hash(_renamed_stream(self.tokens, self.declared, self.profile)),
-            skeleton=skeleton,
-            calls=tuple(sorted(set(calls))),
-            literals=tuple(literals),
-            visibility=Visibility.UNKNOWN,
-            container_visibility=self.container_visibility,
+    def add(self, statement: _Statement) -> None:
+        """Take in the next statement."""
+        placeholders = self._placeholders
+        self.exact.update(statement.exact)
+        self.renamed.update(
+            b"".join(
+                [
+                    run if isinstance(run, bytes) else _encoded(_placeholder(run, placeholders))
+                    for run in (statement.following if self.token_count else statement.leading)
+                ]
+            )
         )
+        self.token_count += statement.token_count
+        self.skeleton += statement.skeleton
+        self.literals += statement.literals
+        if not statement.calls <= self._called:
+            self._called |= statement.calls
+            self.calls = tuple(sorted(self._called))
 
 
 @dataclass(frozen=True, slots=True)

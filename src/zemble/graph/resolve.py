@@ -44,7 +44,7 @@ _NON_ALPHANUMERIC = re.compile(r"[^a-z0-9]")
 
 
 @lru_cache(maxsize=65536)
-def _language(file_path: str) -> str | None:
+def file_language(file_path: str) -> str | None:
     """The language of a workspace-relative file, from its suffix.
 
     AIDEV-NOTE: memoised, like `_family`: resolution asks it per edge, never per file, and a
@@ -166,7 +166,7 @@ class Resolver:
         AIDEV-NOTE: memoised because `_same_family` asks it for every candidate of every call;
         a module's rebuild asked it 16 million times and spent 40% of its time in pathlib.
         """
-        return family_of(_language(file_path))
+        return family_of(file_language(file_path))
 
     def _same_family(self, symbols: list[Symbol], file_path: str) -> list[Symbol]:
         """Keep the symbols a file may resolve into: those of its own language family.
@@ -236,7 +236,7 @@ class Resolver:
         imported = context.imports.explicit.get(name)
         if imported is not None:
             exact = self._lookup_qualified(imported, TYPE_KINDS, context.file_path)
-            if exact or _language(context.file_path) == _STRICT_IMPORT_LANGUAGE:
+            if exact or file_language(context.file_path) == _STRICT_IMPORT_LANGUAGE:
                 # A Java import names exactly one type. If it is not in the workspace it is a
                 # JDK or third-party type, and falling back to a same-named workspace type
                 # would be wrong, not merely imprecise.
@@ -648,6 +648,11 @@ def _namespace_matches(written: str, file_path: str) -> bool:
 def _file_of(symbol_id: str) -> str:
     """Return the file path encoded in a symbol id."""
     return symbol_id.split("#", 1)[0]
+
+
+def test_names_of(subject: str) -> list[str]:
+    """Every name :func:`_subject_name` could read as a test of this subject."""
+    return [f"{subject}{suffix}" for suffix in _TEST_SUFFIXES] + [f"{prefix}{subject}" for prefix in _TEST_PREFIXES]
 
 
 def _subject_name(name: str) -> str | None:

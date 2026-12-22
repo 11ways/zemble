@@ -100,6 +100,7 @@ _KIND_BY_VALUE: dict[str, SymbolKind] = {kind.value: kind for kind in SymbolKind
 #: The kinds a by-name answer serves. Fields and packages are most rows of a popular name (`id`, `server`, `label`)
 #: and no by-name question asks for them.
 _NAMED_KIND_VALUES: tuple[str, ...] = tuple(sorted(kind.value for kind in TYPE_KINDS | CALLABLE_KINDS))
+_TYPE_KIND_VALUES: tuple[str, ...] = tuple(sorted(kind.value for kind in TYPE_KINDS))
 
 
 @dataclass(frozen=True)
@@ -306,6 +307,7 @@ class SqliteLookup:
         self._by_name: dict[str, _Named] = {}
         self._members: dict[str, list[Symbol]] = {}
         self._in_file: dict[str, list[Symbol]] = {}
+        self._types_in_file: dict[str, list[Symbol]] = {}
         self._declarations: dict[tuple[DeclarationKey, str], list[Symbol]] = {}
         self._supertypes: dict[str, list[str]] = {}
         self._contexts: dict[str, FileContext] = {}
@@ -317,6 +319,7 @@ class SqliteLookup:
             self._members,
             self._in_file,
             self._declarations,
+            self._types_in_file,
         )
         self._asked: Counter[tuple[int, object]] = Counter()
 
@@ -379,8 +382,14 @@ class SqliteLookup:
         return found
 
     def types_in_file(self, file_path: str) -> list[Symbol]:
-        """Return the type declarations of one file."""
-        return [symbol for symbol in self.in_file(file_path) if symbol.kind in TYPE_KINDS]
+        """Return the type declarations of one file, decoding no other symbol of it: every type name written asks."""
+        self._asked[(6, file_path)] += 1
+        found = self._types_in_file.get(file_path)
+        if found is None:
+            placeholders = ",".join("?" * len(_TYPE_KIND_VALUES))
+            found = self._select(f"file_path = ? AND +kind IN ({placeholders})", file_path, *_TYPE_KIND_VALUES)
+            self._types_in_file[file_path] = found
+        return found
 
     def in_file(self, file_path: str) -> list[Symbol]:
         """Return every declaration of one file."""

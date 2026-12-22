@@ -62,7 +62,7 @@ from zemble.embedding.base import Embedder
 from zemble.graph.facts import matches_facts_glob
 from zemble.graph.refresh import names_nothing, stamp
 from zemble.index import ZembleIndex
-from zemble.index.chunk_store import ChunkList
+from zemble.index.chunk_store import ChunkList, file_paths_of
 from zemble.index.create import change_set_moves_anything, tree_moves_anything
 from zemble.index.files import get_extensions
 from zemble.index.overlay import OverlayIndex, build_overlay, overlay_folder
@@ -1690,7 +1690,7 @@ async def _cmd_architectural(daemon: Daemon, args: dict[str, Any]) -> Any:
     from zemble.dedup.architectural import architectural_candidates
 
     _key, index = await daemon.index_for(args)
-    files = sorted({index._public_chunk(index.chunks[row]).file_path for row in range(len(index.chunks))})
+    files = sorted({index._public_path(path) for path in set(file_paths_of(index.chunks))})
     return await daemon.with_graph(
         _root_of(args),
         lambda graph: architectural_candidates(

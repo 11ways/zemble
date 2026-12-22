@@ -107,7 +107,7 @@ def _log_finished(root: str, state: dict[str, Any], elapsed: float) -> None:
         )
     logger.info(
         "graph refresh of %s finished in %.1f s (worker %.1f s, peak %.0f MiB): %d of %d file(s) re-extracted, "
-        "%d re-resolved, %d removed%s%s%s",
+        "%d re-resolved, %d removed%s%s%s%s",
         _subject(root, state),
         elapsed,
         state.get("build_seconds", 0.0),
@@ -117,6 +117,7 @@ def _log_finished(root: str, state: dict[str, Any], elapsed: float) -> None:
         stats.get("reresolved_files", 0),
         stats.get("removed_files", 0),
         ", then compacted" if stats.get("compacted") else "",
+        f"; {stats['asked_edges']} edge(s) of other files asked again" if stats.get("asked_edges") else "",
         second,
         kept,
     )

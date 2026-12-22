@@ -247,6 +247,55 @@ def collect_embeddings(cache_folder: Path, *, grace_days: int, dry_run: bool) ->
     return reports
 
 
+#: `cache_meta` key: the day and grace period of the last real sweep of a file no index references.
+_SWEPT_KEY = "swept"
+
+
+def _swept_today(path: Path, grace_days: int) -> bool:
+    """Whether a file was already swept today with this grace period."""
+    connection = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
+    try:
+        row = connection.execute("SELECT value FROM cache_meta WHERE key = ?", (_SWEPT_KEY,)).fetchone()
+    except sqlite3.OperationalError:
+        return False
+    finally:
+        connection.close()
+    return row is not None and row[0] == _sweep_mark(grace_days)
+
+
+def _sweep_mark(grace_days: int) -> str:
+    """What a sweep of today with this grace period leaves in a file."""
+    return f"{today()}/{grace_days}"
+
+
+def collect_unused_daily(directory: Path, *, grace_days: int) -> list[EmbeddingSweep]:
+    """Run :func:`collect_unused` for real, at most once a day per folder.
+
+    Use stamps count days, so whatever the first sweep of a day kept, a later one that day keeps too: a clone
+    report that swept on every run read and rewrote its whole 893 MB mirror to find nothing (4.2 of 11 s,
+    2026-12-22). A refused sweep leaves no mark and is tried again.
+
+    :param directory: The folder holding the per-family sqlite files.
+    :param grace_days: Keep a vector stored or served within this many days.
+    :return: One report per cache file, or nothing when every file was swept today.
+    """
+    paths = sorted(directory.glob("*.sqlite")) if directory.is_dir() else []
+    if all(_swept_today(path, grace_days) for path in paths):
+        return []
+    reports = collect_unused(directory, grace_days=grace_days, dry_run=False)
+    for report in reports:
+        if report.refused is None:
+            connection = connect_cache(report.path)
+            try:
+                connection.execute(
+                    "INSERT OR REPLACE INTO cache_meta (key, value) VALUES (?, ?)",
+                    (_SWEPT_KEY, _sweep_mark(grace_days)),
+                )
+            finally:
+                connection.close()
+    return reports
+
+
 def collect_unused(directory: Path, *, grace_days: int, dry_run: bool) -> list[EmbeddingSweep]:
     """Sweep the vectors nobody used within the grace period, for a cache no saved index references.
 
@@ -279,7 +328,7 @@ def collect_unused(directory: Path, *, grace_days: int, dry_run: bool) -> list[E
 def _sweep_file(
     report: EmbeddingSweep, marked: set[str], *, dry_run: bool, legacy: dict[str, str] | None = None
 ) -> None:
-    """Count, and unless dry, delete and VACUUM, the rows of one file that are neither marked nor recent.
+    """Count, and unless dry, delete the rows of one file that are neither marked nor recent, then VACUUM any free page.
 
     A real run first copies each marked key held only under its `legacy` key to the key, so the
     sweep can age the old row out without losing the vector.
@@ -335,7 +384,8 @@ def _sweep_file(
         connection.execute("DROP TABLE doomed")
         connection.execute("DROP TABLE keep")
         report.vacuum_short = _vacuum_shortfall(report.path, _live_bytes(connection), temp_in_memory)
-        if report.vacuum_short is None:
+        # Without a free page there is nothing to hand back, and VACUUM would only copy the file twice.
+        if report.vacuum_short is None and connection.execute("PRAGMA freelist_count").fetchone()[0]:
             connection.execute("VACUUM")
             report.vacuumed = True
         connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")

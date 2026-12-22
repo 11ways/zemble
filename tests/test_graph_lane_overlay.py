@@ -228,7 +228,8 @@ def test_a_lane_overlay_answers_what_a_whole_graph_of_its_edits_would(lanes: tup
     owned, own_symbols = _own_rows(lane)
     assert owned == {"core/src/main/java/core/Base.java", "core/src/main/java/core/Added.java"}, "1: own rows only"
     assert own_symbols < 10, "1: the overlay holds its own symbols, not its base's"
-    assert stats.restored_files >= 1, "1: a dependent that resolves as before is left to the base"
+    assert stats.asked_edges >= 1, "1: a call that can reach a moved name is asked again"
+    assert stats.restored_files == 0, "1: and its file is not resolved just to come out as the base has it"
     assert "extra/src/main/java/extra/User.java" in _own_edge_files(lane), "1: one that resolves anew is stored"
     assert "other/src/main/java/other/Lonely.java" not in _own_edge_files(lane), "1: and none of its rows stored"
     build_graph(str(reference))
@@ -265,6 +266,12 @@ def test_a_lane_overlay_answers_what_a_whole_graph_of_its_edits_would(lanes: tup
     assert stats.extracted_files == 1, "2: the edited file alone is extracted"
     build_graph(str(reference), changed_paths=[reference / "extra/src/main/java/extra/User.java"])
     assert _answers(lane) == _answers(reference), "2: and the overlay still answers like the whole graph"
+
+    # 2b. The base checked whole with nothing changed, as a daemon does when it starts, leaves the overlay fresh.
+    stats = build_graph(str(workspace))
+    assert (stats.extracted_files, stats.reresolved_files) == (0, 0), "2b: the base had nothing to do"
+    assert not graph_stale(str(lane)), "2b: so the overlay made on it still stands"
+    assert build_graph(str(lane)).extracted_files == 0, "2b: and is refreshed in place, never made again"
 
     # 3. The base moving (refreshed in place) makes the overlay stale; it is rebuilt on the new base.
     assert not graph_stale(str(lane)), "3: an overlay on the current base is fresh"
@@ -558,6 +565,27 @@ def test_a_dependent_whose_ambiguous_calls_only_count_one_more_candidate_is_left
     finally:
         connection.close()
     assert resolution == "ambiguous", "the base answers it as the ambiguous call it is in the lane too"
+
+
+def test_a_lane_s_own_file_resolved_again_keeps_the_order_of_its_source(lanes: tuple[Path, Path, Path]) -> None:
+    """An exercise edge names the first line that mentions its subject, also when only another file was edited."""
+    _workspace, lane, reference = lanes
+    # The first mention stands in a method the base does not have, the second in one it does: a base text and a text
+    # of the lane's own sit in different tables, and rows read back through the layered view come out by table.
+    test = (
+        "package extra;\n\npublic class UserTest {\n    void early() { new User().use(null); }\n"
+        "    void test() { new User().use(null); }\n}\n"
+    )
+    for root in (lane, reference):
+        (root / "extra/src/test/java/extra/UserTest.java").write_text(test, encoding="utf-8")
+    build_graph(str(lane))
+    for root in (lane, reference):
+        user = USER.replace("use(Base base)", "use(Base base, int more)")
+        (root / "extra/src/main/java/extra/User.java").write_text(user, encoding="utf-8")
+    stats = build_graph(str(lane))
+    assert stats.extracted_files == 1, "setup: the test file, whose call lost its target, is resolved from its rows"
+    build_graph(str(reference))
+    assert _answers(lane)["edges"] == _answers(reference)["edges"], "the lane answers what a cold build does"
 
 
 def test_a_lane_s_own_facts_file_stores_the_symbol_facts_of_only_the_sources_it_changed(

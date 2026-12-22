@@ -20,10 +20,12 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import astuple, dataclass, field
 from functools import partial
 from pathlib import Path
-from typing import ClassVar
 
 from zemble.cache import find_index_from_cache_folder
+from zemble.graph import dependents
 from zemble.graph import overlay as lane_overlay
+from zemble.graph.dependents import DERIVED_KINDS, Owed, Reach
+from zemble.graph.dependents import chunks as _chunks
 from zemble.graph.facts import (
     TREE_SITTER_SOURCE,
     FactsFile,
@@ -51,7 +53,7 @@ from zemble.graph.lookup import (
     declaration_keys,
     symbol_from_row,
 )
-from zemble.graph.model import Edge, EdgeKind, Resolution, Symbol, SymbolKind
+from zemble.graph.model import Edge, EdgeKind, Resolution, Symbol
 from zemble.graph.resolve import Resolver
 from zemble.index.file_walker import ignored_prefix, walk_entries
 from zemble.index.files import detect_language, get_extensions
@@ -97,9 +99,6 @@ _COMPACT_FREE_FRACTION = 0.25
 _EXPLICIT_COMPACT_FREE_FRACTION = 0.02
 #: Stores below this many pages are left alone; compacting a small file buys nothing.
 _COMPACT_MIN_PAGES = 4096
-# Edge kinds that are computed from resolved symbols rather than extracted from source.
-# They are always recomputed for a re-resolved file, never reloaded and re-inserted.
-_DERIVED_KINDS = (EdgeKind.OVERRIDES.value, EdgeKind.TESTS.value, EdgeKind.EXERCISES.value)
 #: Languages with a hand-written extractor; every other language with a spec and a grammar
 #: goes through the grammar-driven one. A language absent from both is skipped and counted.
 _HAND_WRITTEN = {"java": extract_java_file, "hwk": extract_hwk_file}
@@ -217,6 +216,8 @@ class GraphStats:
     #: Re-resolved files whose stored edge rows stayed where they were, and how many of those rows were rewritten.
     kept_files: int = 0
     rewritten_edges: int = 0
+    #: Edges and methods of files this build did not touch that were asked again because a name they write moved.
+    asked_edges: int = 0
     #: Seconds until a lane's overlay answered with the lane's own files, before its dependents were re-resolved.
     published_seconds: float | None = None
     #: Names a lane overlay's first pass moved, which its second pass re-resolves the writers of.
@@ -243,6 +244,7 @@ class GraphStats:
             "restored_files": self.restored_files,
             "kept_files": self.kept_files,
             "rewritten_edges": self.rewritten_edges,
+            "asked_edges": self.asked_edges,
             "published_seconds": None if self.published_seconds is None else round(self.published_seconds, 3),
             "owed_names": self.owed_names,
         }
@@ -1812,14 +1814,14 @@ def _resolve_owed(
     workers: int,
 ) -> None:
     """Re-resolve the files that wrote a name an overlay's first pass moved, then record that it owes none."""
-    dependents = GraphStats(root=str(root))
+    second = GraphStats(root=str(root))
     connection = connection_to()
     try:
         _run_build(
             connection,
             root,
             scan,
-            dependents,
+            second,
             force=False,
             workers=workers,
             named_changes=named,
@@ -1830,15 +1832,18 @@ def _resolve_owed(
     finally:
         connection.commit()
         connection.close()
-    stats.reresolved_files += dependents.reresolved_files
-    stats.restored_files += dependents.restored_files
-    stats.symbols, stats.edges = dependents.symbols, dependents.edges
-    stats.resolution_counts, stats.facts = dependents.resolution_counts, dependents.facts
+    stats.reresolved_files += second.reresolved_files
+    stats.restored_files += second.restored_files
+    stats.asked_edges += second.asked_edges
+    stats.symbols, stats.edges = second.symbols, second.edges
+    stats.resolution_counts, stats.facts = second.resolution_counts, second.facts
     logger.info(
-        "graph: lane %s: %d dependent file(s) re-resolved, %d of them left to the base unchanged",
+        "graph: lane %s: %d dependent file(s) re-resolved, %d of them left to the base unchanged; "
+        "%d edge(s) asked again",
         root,
-        dependents.reresolved_files,
-        dependents.restored_files,
+        second.reresolved_files,
+        second.restored_files,
+        second.asked_edges,
     )
 
 
@@ -2031,43 +2036,48 @@ def _run_build(
     stats.removed_files = len(removed)
 
     touched = sorted({job[1] for job in changed} | set(removed))
-    # When every file is re-resolved anyway, which names moved cannot add a single target.
+    # When every file is re-resolved anyway, what moved cannot add a single target.
     everything = set(scan.stamps) <= set(touched)
-    before = {} if everything else _declaration_index(connection, touched)
+    before = {} if everything else dependents.stored_declarations(connection, touched)
+    shape = {} if everything else dependents.supertypes(connection, touched)
+    registered = set() if everything else dependents.registrations(connection, touched)
 
     with _scratch(connection):
         _delete_files(connection, touched)
-        after: dict[str, dict[str, int | None]] = {}
+        after: dependents.DeclarationIndex = {}
         for batch in _extracted_batches(changed, workers):
             _insert_extractions(connection, batch, scan.stamps)
             _stage(connection, (edge for extraction in batch for edge in extraction.edges))
             if not everything:
-                for name, shapes in _index_extractions(batch).items():
+                for name, shapes in dependents.extracted_declarations(batch).items():
                     after.setdefault(name, {}).update(shapes)
 
-        moved = owed.names if everything else _merged_moves(_moved_names(before, after), owed.names)
+        if not everything:
+            moved_keys = {(key, value) for key, value, _ in registered ^ dependents.registrations(connection, touched)}
+            owed |= Owed(names=dependents.moved_names(before, after), keys=moved_keys)
         fresh = {job[1] for job in changed}
-        if defer_dependents:
-            deferred, targets = Owed(names=moved, files=fresh | owed.files), set(touched)
-        else:
-            deferred = Owed()
-            targets = set(touched) | owed.files
-            if not everything:
-                targets |= _dependent_files(connection, moved)
-        targets &= set(scan.stamps)
-        sources = {relative: Path(absolute) for absolute, relative in scan.jobs}
-        _resolve_pass(
+        known_files = set(scan.stamps)
+        resolve = partial(
+            _resolve_pass,
             connection,
             fresh,
-            targets,
-            root,
-            stats,
-            named_changes,
-            workers,
-            sources,
-            facts_home,
-            facts=not defer_dependents,
+            root=root,
+            stats=stats,
+            named_changes=named_changes,
+            workers=workers,
+            sources={relative: Path(absolute) for absolute, relative in scan.jobs},
+            facts_home=facts_home,
         )
+        deferred = Owed()
+        if defer_dependents:
+            resolve(set(touched) & known_files, plan=_NO_FACTS)
+            deferred = owed | Owed(unmapped=fresh)
+            if not everything:
+                deferred |= dependents.reshaped(connection, shape, touched)
+        elif everything:
+            resolve(known_files)
+        else:
+            _resolve_reached(connection, resolve, owed, set(touched), shape, known_files, stats)
     _write_meta(connection, root)
     _write_coverage(connection, stats.skipped_by_language)
     # The rows this store holds: for a lane's overlay, its own, not its base's beneath them.
@@ -2081,99 +2091,43 @@ def _run_build(
     return deferred
 
 
-#: The facts plan of a pass that leaves compiler facts to a later one.
-_NO_FACTS = FactsPlan(present={}, states={}, moved=frozenset(), invalidated=frozenset())
+def _resolve_reached(
+    connection: sqlite3.Connection,
+    resolve: Callable[..., tuple[FactsPlan, set[str]]],
+    owed: Owed,
+    touched: set[str],
+    shape: dict[str, tuple[str, ...]],
+    known_files: set[str],
+    stats: GraphStats,
+) -> None:
+    """Resolve the files a build touched, then whatever else their change can reach (`zemble.graph.dependents`).
 
+    Two rounds. The first settles every type and supertype, which is what an edge asked again alone reads; the second
+    resolves the files with an edge that answered differently, or below a type whose supertypes did. It can move
+    nothing further: a supertype is never read through another one.
 
-@dataclass
-class Owed:
-    """What a first pass over a lane's overlay left its second: moved names and the files to map facts onto."""
-
-    names: dict[str, NameMove] = field(default_factory=dict)
-    files: set[str] = field(default_factory=set)
-
-    def __bool__(self) -> bool:
-        """Whether anything is owed."""
-        return bool(self.names or self.files)
-
-    def __or__(self, other: Owed) -> Owed:
-        """Both debts together."""
-        return Owed(_merged_moves(self.names, other.names), self.files | other.files)
-
-    def to_json(self) -> str:
-        """The debt as the overlay's meta records it."""
-        return json.dumps(
-            {"moves": {name: move.to_json() for name, move in sorted(self.names.items())}, "files": sorted(self.files)}
-        )
-
-    @classmethod
-    def from_json(cls, text: str | None) -> Owed:
-        """Read a recorded debt; nothing recorded owes nothing, a bare moved name (older debts) every edge of it."""
-        raw = json.loads(text) if text else {}
-        names = {name: NameMove.UNKNOWN for name in raw.get("names", ())}
-        names.update({name: NameMove.from_json(move) for name, move in raw.get("moves", {}).items()})
-        return cls(names, set(raw.get("files", ())))
-
-
-@dataclass(frozen=True)
-class NameMove:
-    """How one written name's declarations moved: which of its symbols left, and the arities a moved callable has.
-
-    AIDEV-NOTE: Java resolution matches a call only against methods of the call's own arity (Resolver._members_named,
-    _resolve_call_by_name, the facts mapper's candidates), so a moved method reaches no Java call written with another
-    arity, and a moved field none at all (only imports and arity-less refs resolve to fields). Any other moved kind (a
-    type, a constructor, whose fallback answer changes with any overload) moves every arity: None. Other languages
-    are not narrowed: an explicit import resolves a call by name alone.
+    :param shape: The supertypes the touched files' types had before the build.
     """
-
-    #: The symbols of the name that left; None when unknown (a debt recorded before moves were), which reaches all.
-    lost: frozenset[str] | None = frozenset()
-    arities: frozenset[int] | None = frozenset()
-
-    UNKNOWN: ClassVar[NameMove]
-
-    def __or__(self, other: NameMove) -> NameMove:
-        """Both moves of one name together."""
-        lost = None if self.lost is None or other.lost is None else self.lost | other.lost
-        arities = None if self.arities is None or other.arities is None else self.arities | other.arities
-        return NameMove(lost, arities)
-
-    def reaches(self, *, dst_id: str | None, arity: int | None, source: str | None, java: bool) -> bool:
-        """Whether an edge written to the name, stored as given, may resolve differently after this move.
-
-        A compiler fact named its target's owner and descriptor, so one mapped onto a symbol that stayed keeps it
-        whatever method moved; a moved type or constructor may change its mapping (a type stands for a constructor
-        it lacked).
-        """
-        if self.lost is None or (dst_id is not None and dst_id in self.lost) or self.arities is None:
-            return True
-        if (source or TREE_SITTER_SOURCE) != TREE_SITTER_SOURCE:
-            return dst_id is None
-        return not java or arity is None or arity < 0 or arity in self.arities
-
-    def to_json(self) -> dict[str, list | None]:
-        """The move as an overlay's recorded debt keeps it."""
-        return {
-            "lost": None if self.lost is None else sorted(self.lost),
-            "arities": None if self.arities is None else sorted(self.arities),
-        }
-
-    @classmethod
-    def from_json(cls, raw: dict) -> NameMove:
-        """Read a recorded move."""
-        lost, arities = raw.get("lost"), raw.get("arities")
-        return cls(None if lost is None else frozenset(lost), None if arities is None else frozenset(arities))
+    if owed.unmapped:
+        described = set().union(*(state.covers for state in _facts_states(connection).values()))
+        owed = owed | Owed(files=owed.unmapped & described)
+    reach = Reach(connection, owed)
+    shape = dict(shape)
+    plan, resolved = resolve((touched | reach.first_files()) & known_files, unread=reach.unread, shape=shape)
+    below = dependents.reshaped(connection, shape, sorted(resolved | touched))
+    rest = reach.other_files(below, resolved | touched) & known_files
+    stats.asked_edges += reach.asked
+    stats.rewritten_edges += reach.recounted
+    if rest:
+        # The first round mapped and recorded every facts file that moved.
+        states = _facts_states(connection)
+        settled = FactsPlan(plan.present, states, moved=frozenset(), invalidated=frozenset())
+        resolve(rest, plan=settled, unread=reach.unread)
 
 
-NameMove.UNKNOWN = NameMove(lost=None, arities=None)
-
-
-def _merged_moves(first: dict[str, NameMove], second: dict[str, NameMove]) -> dict[str, NameMove]:
-    """Every name either map moved, a name both moved with both moves."""
-    merged = dict(first)
-    for name, move in second.items():
-        merged[name] = merged[name] | move if name in merged else move
-    return merged
+#: The facts plan of a pass that leaves compiler facts to a later one: nothing moved, nothing is mapped, no status row
+#: is written.
+_NO_FACTS = FactsPlan(present={}, states={}, moved=frozenset(), invalidated=frozenset())
 
 
 @contextmanager
@@ -2265,26 +2219,44 @@ def _unstage(
     :param in_place: Whether the lazy files' rows stay in the store this build writes, with only their supertype
         edges hidden from resolution, for `_keep_in_place` to rewrite the ones that come out different.
     """
-    derived = ",".join("?" * len(_DERIVED_KINDS))
-    hierarchy = ",".join("?" * len(HIERARCHY_KINDS))
     eager = [path for path in paths if path not in lazy]
     supertypes_only = [path for path in paths if path in lazy]
-    for chosen, kinds, values in (
-        (eager, f"NOT IN ({derived})", _DERIVED_KINDS),
-        (supertypes_only, f"IN ({hierarchy})", HIERARCHY_KINDS),
-    ):
-        for chunk in _chunks(chosen):
-            placeholders = ",".join("?" * len(chunk))
-            connection.execute(
-                f"INSERT INTO scratch.pending SELECT * FROM edges "  # noqa: S608
-                f"WHERE file_path IN ({placeholders}) AND kind {kinds}",
-                [*chunk, *values],
-            )
+    _stage_own_rows(connection, eager, "NOT IN", DERIVED_KINDS)
+    if in_place:
+        _stage_own_rows(connection, supertypes_only, "IN", HIERARCHY_KINDS)
+    else:
+        kinds = f"IN ({','.join('?' * len(HIERARCHY_KINDS))})"
+        rows = lane_overlay.base_edges(connection, supertypes_only, kinds, HIERARCHY_KINDS)
+        connection.executemany(
+            f"INSERT INTO scratch.pending ({_EDGE_COLUMNS_SQL}) VALUES ({_EDGE_PLACEHOLDERS})",  # noqa: S608
+            map(tuple, rows),
+        )
     if in_place:
         _delete_edges(connection, eager)
         _hide_supertypes(connection, supertypes_only)
     else:
         _delete_edges(connection, paths)
+
+
+def _stage_own_rows(connection: sqlite3.Connection, paths: Sequence[str], test: str, kinds: Sequence[str]) -> None:
+    """Copy the edges some files have in the store being written into the scratch table, in the order they were stored.
+
+    AIDEV-NOTE: that is their source's order, and an exercise edge takes the line of the first edge that reaches its
+    subject. Read through the `edges` view they came back in whatever order its joins gave, so a lane's own test files,
+    resolved a second time, named a later line than a cold build does.
+    """
+    texts = {"src_id": "src", "dst_id": "dst", "file_path": "file"}
+    columns = ", ".join(
+        f"(SELECT text FROM refs WHERE key = e.{texts[column]})" if column in texts else f"e.{column}"
+        for column in _EDGE_COLUMNS
+    )
+    for chunk in _chunks(paths):
+        connection.execute(
+            f"INSERT INTO scratch.pending ({_EDGE_COLUMNS_SQL}) SELECT {columns} FROM main.edge_rows e "  # noqa: S608
+            f"WHERE e.file IN (SELECT key FROM refs WHERE text IN ({','.join('?' * len(chunk))})) "
+            f"AND e.kind {test} ({','.join('?' * len(kinds))}) ORDER BY e.rowid",
+            [*chunk, *kinds],
+        )
 
 
 def _hide_supertypes(connection: sqlite3.Connection, paths: Sequence[str]) -> None:
@@ -2328,7 +2300,7 @@ def _stored_edges(connection: sqlite3.Connection, paths: Sequence[str]) -> dict[
 
 def _stored_members(stored: dict[str, list[sqlite3.Row]], batch: Sequence[str], lazy: set[str]) -> list[Edge]:
     """The unresolved non-supertype edges of a batch's lazy files, from the rows the store still holds for them."""
-    excluded = {*HIERARCHY_KINDS, *_DERIVED_KINDS}
+    excluded = {*HIERARCHY_KINDS, *DERIVED_KINDS}
     return [
         _reset(edge_from_row(row))
         for path in batch
@@ -2423,7 +2395,7 @@ def _base_members(connection: sqlite3.Connection, batch: Sequence[str], lazy: se
     chosen = [path for path in batch if path in lazy]
     if not chosen:
         return []
-    excluded = (*HIERARCHY_KINDS, *_DERIVED_KINDS)
+    excluded = (*HIERARCHY_KINDS, *DERIVED_KINDS)
     rows = lane_overlay.base_edges(connection, chosen, f"NOT IN ({','.join('?' * len(excluded))})", excluded)
     return [_reset(edge_from_row(row)) for row in rows]
 
@@ -2436,16 +2408,22 @@ def _drop_staged(connection: sqlite3.Connection, batch: Sequence[str]) -> None:
 
 
 def _write_meta(connection: sqlite3.Connection, root: Path) -> None:
-    """Record the graph format version and the root it was built from."""
-    connection.executemany(
-        "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
-        [
-            ("format_version", str(GRAPH_FORMAT_VERSION)),
-            ("root", str(root)),
-            ("language", ",".join(GRAPH_LANGUAGES)),
-            ("built_at", str(time.time())),
-        ],
-    )
+    """Record the graph format version and the root it was built from, and stamp a build that changed a row.
+
+    AIDEV-NOTE: `built_at` names the content an overlay was made on (`_overlay_of`), so a refresh that wrote no row
+    leaves it. Stamped every time, the check of the whole tree a daemon starts with threw every lane's overlay
+    away: 344 s to resolve 20,312 files of an unchanged lane again (2026-12-22). The connection counts every row
+    it wrote since it was opened, a migration's included.
+    """
+    rows = [
+        ("format_version", str(GRAPH_FORMAT_VERSION)),
+        ("root", str(root)),
+        ("language", ",".join(GRAPH_LANGUAGES)),
+    ]
+    stamped = connection.execute("SELECT 1 FROM main.meta WHERE key = 'built_at'").fetchone() is not None
+    if connection.total_changes or not stamped:
+        rows.append(("built_at", str(time.time())))
+    connection.executemany("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", rows)
 
 
 def _write_coverage(connection: sqlite3.Connection, skipped: dict[str, int]) -> None:
@@ -2453,72 +2431,6 @@ def _write_coverage(connection: sqlite3.Connection, skipped: dict[str, int]) -> 
     connection.execute(
         "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", ("skipped_by_language", json.dumps(skipped))
     )
-
-
-#: The symbol kinds the resolver matches only at a call's own arity; FIELD no Java call of a known arity reaches.
-_ARITY_MATCHED_KINDS = frozenset({SymbolKind.METHOD.value, SymbolKind.FUNCTION.value})
-_UNCALLED_KINDS = frozenset({SymbolKind.FIELD.value})
-#: The _shape of a symbol no call with a known arity can resolve to.
-_NO_CALL = -1
-
-
-def _shape(kind: str, param_types: Sequence[str]) -> int | None:
-    """The arity a call must write to reach a symbol, _NO_CALL for none, or None when a call of any arity may."""
-    if kind in _UNCALLED_KINDS:
-        return _NO_CALL
-    return len(param_types) if kind in _ARITY_MATCHED_KINDS else None
-
-
-def _declaration_index(connection: sqlite3.Connection, paths: Sequence[str]) -> dict[str, dict[str, int | None]]:
-    """Map every written name declared in the given files to the symbol ids that carry it, each with its _shape."""
-    index: dict[str, dict[str, int | None]] = {}
-    for chunk in _chunks(paths):
-        placeholders = ",".join("?" * len(chunk))
-        query = f"SELECT name, qualified_name, id, kind, param_types FROM symbols WHERE file_path IN ({placeholders})"  # noqa: S608
-        for row in connection.execute(query, chunk):
-            shape = _shape(row["kind"], json.loads(row["param_types"] or "[]"))
-            index.setdefault(row["name"], {})[row["id"]] = shape
-            index.setdefault(row["qualified_name"], {})[row["id"]] = shape
-    return index
-
-
-def _index_extractions(extractions: Iterable[FileExtraction]) -> dict[str, dict[str, int | None]]:
-    """Build the same name -> symbol id -> shape map from freshly extracted files."""
-    index: dict[str, dict[str, int | None]] = {}
-    for extraction in extractions:
-        for symbol in extraction.symbols:
-            shape = _shape(symbol.kind.value, symbol.param_types)
-            index.setdefault(symbol.name, {})[symbol.id] = shape
-            index.setdefault(symbol.qualified_name, {})[symbol.id] = shape
-    return index
-
-
-#: What a declaration index answers for a symbol it does not hold: never a shape.
-_ABSENT = object()
-
-
-def _moved_names(
-    before: dict[str, dict[str, int | None]], after: dict[str, dict[str, int | None]]
-) -> dict[str, NameMove]:
-    """Return the names whose declaration set changed, so their users must re-resolve, each with how it moved.
-
-    Re-resolving every file that merely mentions a name declared in a touched file
-    is correct but hopeless in practice: a common method name like `of` drags in
-    thousands of files on every save. What actually invalidates a resolution is the
-    name pointing somewhere else, which is exactly a change in this map. A rename, a
-    move between packages and a file rename all change it; re-saving a file does not.
-    """
-    moves: dict[str, NameMove] = {}
-    for name in before.keys() | after.keys():
-        was, now = before.get(name, {}), after.get(name, {})
-        if was == now:
-            continue
-        changed = [was[i] for i in was if now.get(i, _ABSENT) != was[i]] + [
-            now[i] for i in now if was.get(i, _ABSENT) != now[i]
-        ]
-        arities = None if None in changed else frozenset(s for s in changed if s is not None and s != _NO_CALL)
-        moves[name] = NameMove(frozenset(was.keys() - now.keys()), arities)
-    return moves
 
 
 def _delete_files(connection: sqlite3.Connection, paths: Sequence[str]) -> None:
@@ -2535,36 +2447,6 @@ def _delete_files(connection: sqlite3.Connection, paths: Sequence[str]) -> None:
             connection.execute(f"DELETE FROM {table} WHERE file_path IN ({placeholders})", chunk)  # noqa: S608
         _delete_edges(connection, chunk)
         connection.execute(f"DELETE FROM files WHERE path IN ({placeholders})", chunk)  # noqa: S608
-
-
-def _dependent_files(connection: sqlite3.Connection, moves: dict[str, NameMove]) -> set[str]:
-    """Return files holding an edge a moved name may now resolve differently (NameMove.reaches).
-
-    A rename or a move changes which symbol a name points at, so every file that
-    wrote that name must be resolved again even though its own text did not change.
-    """
-    dependents: set[str] = set()
-    for chunk in _chunks(sorted(moves)):
-        placeholders = ",".join("?" * len(chunk))
-        query = (
-            "SELECT DISTINCT file_path, dst_name, dst_id, arity, source FROM edges "  # noqa: S608
-            f"WHERE dst_name IN ({placeholders})"
-        )
-        for row in connection.execute(query, chunk):
-            if row["file_path"] in dependents:
-                continue
-            java = detect_language(Path(row["file_path"])) == "java"
-            if moves[row["dst_name"]].reaches(
-                dst_id=row["dst_id"], arity=row["arity"], source=row["source"], java=java
-            ):
-                dependents.add(row["file_path"])
-    return dependents
-
-
-def _chunks(items: Sequence[str], size: int = 400) -> Iterator[Sequence[str]]:
-    """Split a sequence into chunks small enough for a sqlite IN clause."""
-    for start in range(0, len(items), size):
-        yield items[start : start + size]
 
 
 def _declaration_rows(symbols: Iterable[Symbol]) -> list[tuple[str, str, str, str]]:
@@ -2638,8 +2520,10 @@ def _resolve_pass(
     sources: dict[str, Path],
     facts_home: Path | None,
     *,
-    facts: bool = True,
-) -> None:
+    plan: FactsPlan | None = None,
+    unread: Collection[str] = (),
+    shape: dict[str, tuple[str, ...]] | None = None,
+) -> tuple[FactsPlan, set[str]]:
     """Run pass 2 for the target files against the whole workspace symbol table, a batch at a time.
 
     The facts overlay is folded in here rather than afterwards, because the derived
@@ -2651,20 +2535,28 @@ def _resolve_pass(
     re-resolving keeps every edge it had. The supertype edges of every target are resolved
     first, because a call chain may climb through any of them; everything else resolves and
     is written per batch of files, through a lookup that forgets between batches.
+
+    :param plan: What to map of the facts files, when a pass before this one, or the caller, decided it.
+    :param unread: Files whose stored edges do not say all their source does, to be extracted again when resolved.
+    :param shape: Filled in with the supertypes the targets' types had, which this pass is about to replace.
+    :return: The facts plan it ran on, and every file it resolved: the targets, and what the facts added to them.
     """
     known_files = {row["path"] for row in connection.execute("SELECT path FROM files")}
-    # Without facts the plan is empty: nothing moved, nothing is mapped, no status row is written.
-    plan, parsed = _plan_facts(connection, root, named_changes, facts_home) if facts else (_NO_FACTS, {})
-    targets |= plan.invalidated
-    targets &= known_files
+    parsed: dict[str, FactsFile] = {}
+    if plan is None:
+        plan, parsed = _plan_facts(connection, root, named_changes, facts_home)
+    targets = (targets | plan.invalidated) & known_files
 
     _write_facts_symbols_for_read(connection, root, plan, set(parsed))
     overlay, targets = _map_overlay_for(
         connection, root, plan, targets, known_files, list(parsed.values()), home=facts_home
     )
-    stats.reresolved_files = len(targets)
+    stats.reresolved_files += len(targets)
 
     ordered = sorted(targets)
+    if shape is not None:
+        # The rows of a file extracted again are gone already: the caller read its types' supertypes before that.
+        shape.update(dependents.supertypes(connection, ordered))
     overlaid = lane_overlay.is_overlay(connection)
     # An overlay's base rows stay on disk under their masks, so the files whose edges come from the base
     # stage only their supertype edges now and the rest a batch at a time: a lane's dependents are most
@@ -2673,7 +2565,8 @@ def _resolve_pass(
     lazy = lane_overlay.base_visible_files(connection, ordered) if overlaid else set(ordered) - fresh
     kept = frozenset() if overlaid else frozenset(lazy)
     _unstage(connection, ordered, lazy=lazy, in_place=not overlaid)
-    lazy -= _recover_extracted_edges(connection, plan, overlay, targets - fresh, workers, sources)
+    changed_coverage = plan.invalidated | plan.moved_coverage(overlay)
+    lazy -= _recover_extracted_edges(connection, (changed_coverage | set(unread)) & targets - fresh, workers, sources)
 
     lookup = SqliteLookup(connection)
     resolver = Resolver(lookup)
@@ -2714,11 +2607,14 @@ def _resolve_pass(
             stats.restored_files += lane_overlay.restore_unchanged(connection, batch)
             _drop_staged(connection, batch)
     _delete_edges(connection, replaced)
-    stats.rewritten_edges = _publish_changed(connection)
-    stats.kept_files = len(kept) - len(replaced)
+    stats.rewritten_edges += _publish_changed(connection)
+    stats.kept_files += len(kept) - len(replaced)
     _publish_resolved(connection)
+    for table in ("pending", "resolved", "changed"):
+        connection.execute(f"DELETE FROM scratch.{table}")  # noqa: S608
     _write_facts_status(connection, overlay, plan)
     stats.facts = _facts_stats(connection)
+    return plan, targets
 
 
 def _file_of_edge(edge: Edge) -> str:
@@ -2728,13 +2624,11 @@ def _file_of_edge(edge: Edge) -> str:
 
 def _recover_extracted_edges(
     connection: sqlite3.Connection,
-    plan: FactsPlan,
-    overlay: FactsOverlay,
-    stored_targets: set[str],
+    lost: set[str],
     workers: int,
     sources: dict[str, Path],
 ) -> set[str]:
-    """Re-extract the target files whose facts coverage may have changed, staging their edges a batch at a time.
+    """Re-extract the target files whose stored edges are not all their source's, staging them a batch at a time.
 
     A covered file's extracted edges are REPLACED by the overlay's, so they are not in the
     table to reload: a file that loses its facts would otherwise be re-resolved from degraded
@@ -2743,10 +2637,9 @@ def _recover_extracted_edges(
 
     :return: The files re-extracted, whose staged edges are now their source's.
     """
-    changed_coverage = (plan.invalidated | plan.moved_coverage(overlay)) & stored_targets
     jobs = [
         (str(sources[path]), path)
-        for path in sorted(changed_coverage)
+        for path in sorted(lost)
         if path in sources and extractor_for(sources[path]) is not None
     ]
     reread: set[str] = set()

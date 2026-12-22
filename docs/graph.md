@@ -455,19 +455,28 @@ keys off `graph_present` - the pointer or the legacy file - so a torn store is t
 one it keeps driving rather than the one it quietly stops refreshing.
 
 A rebuild re-extracts only files whose mtime or size changed, then re-resolves
-(a) those files, (b) their **dependents**: every file holding an edge whose
-written destination name now points somewhere else, and (c) the files whose facts
-coverage moved.
+(a) those files, (b) their **dependents**: every file holding an edge that no
+longer resolves as stored, and (c) the files whose facts coverage moved.
 
-That second part is narrower than "every file mentioning a name declared in a
-changed file", deliberately. A common method name such as `of` is written in
-thousands of files, so the broad rule turns every save into a full re-resolve.
-What actually invalidates a resolution is the name-to-symbol mapping changing,
-so that is what is compared: name to declaring symbol ids, before against after,
-both sides read straight off `symbols(file_path)` and `edges(dst_name)`. A rename,
-a move between packages and a file rename all change it; re-saving a file does not.
-On the javaweb workspace, touching `PageWindow.java` re-resolves one file, while
-renaming `PageWindow.of` re-resolves about 2600.
+What can change the answer of an edge in a file nobody touched is a name pointing
+somewhere else, so that is what is compared: name to declaring symbol ids, before
+against after. A rename, a move between packages and a file rename all change it;
+re-saving a file does not.
+
+**A moved name is a question to the edges that write it, not a verdict on their
+files** (`zemble/graph/dependents.py`, whose module comment lists every answer an
+edge's resolution reads outside its file, each with its rule). `get` and `of` are
+written in thousands of files, and nearly none of those edges can mean the `get`
+that moved, so each such edge is resolved again on its own and compared with its
+stored row; only a file where one answers differently is resolved whole. It runs in
+two rounds: supertype edges first, so the hierarchy every call reads is final, then
+the rest. Three things have no edge to ask and are resolved whole at once: a file
+whose import brings a moved type in without its name (a static import, an alias), a
+test named after a moved type, a template writing a moved registration key. Methods
+that share a moved one's name have their overrides derived again and compared.
+
+A package is no declaration of its last segment: nothing resolves to a package by
+name, and a file added to `...search.read` used to move `read` everywhere.
 
 ### Nothing more than the targets need
 
@@ -590,12 +599,21 @@ daemon's lane (change set, one extraction process, as `graph_worker` runs it): 1
 2.0 s extraction, 0.9 s deleting the touched rows, 15.5 s the resolve pass (2.9 s loading
 staged edges, 5.1 s resolving calls and members, 3.3 s publishing the resolved edges, the rest
 the hierarchy, derived edges and staging) and under 0.5 s everything else. The resolve pass
-covers 1,580 files, not 235: the pull changed the declaration set of 3,116 names, and the
-dependents rule re-resolves every file that writes one of them (`of` alone is written in 663
-files, `get` in 583). Names written in fewer than 50 files still pull in 904 dependents, so no
-cut-off on common names avoids it; a narrower invalidation key (name plus arity, or the
-receiver type a call names) would, and is not built. Until 2026-11-21 the pass also re-derived
-each edge's file language and test-ness per edge (1.7 s of 21.6 s); both are memoised now.
+covers 1,580 files, not 235: the pull changed the declaration set of 3,116 names, and until
+2026-12-22 every file that wrote one of them was resolved again (`of` alone is written in 663
+files, `get` in 583). Until 2026-11-21 the pass also re-derived each edge's file language and
+test-ness per edge (1.7 s of 21.6 s); both are memoised now.
+
+**Asking the edges instead** (2026-12-22, a lane of the zenit workspace: 29,322 files and 7.2M
+edges in its world, one process as the daemon runs it; the results equal a resolution of all
+29,322 files row for row):
+
+| Refresh | Files resolved before | Time | Files resolved now | Time |
+| --- | --- | --- | --- | --- |
+| Lane overlay from scratch, 255 changed files | 20,312 | 344 s | 376, and 579,258 edges asked | 49 s |
+| One file gains a `get` and an `of` | 14,485 | 257 s | 1, and 212,190 edges asked | 7.7 s |
+| One file gains a nested type `Entry` | 422 | 20.5 s | 1, and 15,058 edges asked | 5.0 s |
+| A method body edited | 1 | 1.0 s | 1 | 1.0 s |
 
 The walk lane costs the source walk (0.6 s) plus the facts discovery walk (1.4 s),
 the latter because `**/build/zemble/*.jsonl` can prune nothing - `**` keeps every

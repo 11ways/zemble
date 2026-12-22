@@ -52,6 +52,74 @@ def _units(name: str, **kwargs: object) -> list:
     return extract_units(path.read_bytes(), name, **kwargs)  # type: ignore[arg-type]
 
 
+#: Statements whose streams meet at every awkward seam: a declared name met first in any of them, a member of that name
+#: behind a separator, on its own line and across lines, a comment, a nested block, and nothing declared at all.
+_SEAMS = """class Seams {
+    int run(int first, Other other) {
+        int total = first;
+        total += other.first;
+        // total is not a token here
+        if (total > 3) { first = total; }
+        other
+            .total(first);
+        done();
+        String name = "a" + total;
+        return total;
+    }
+}
+"""
+
+
+def test_a_window_is_the_stream_of_its_statements_read_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every window hashes, counts and lists what its own statements do, and the tree is read once per statement."""
+    from zemble.dedup import units
+    from zemble.dedup.languages import profile_for
+
+    profile = profile_for(Path("Seams.java"))
+    assert profile is not None, "setup: Java has a profile"
+    lines = _SEAMS.splitlines(keepends=True)
+    declared = frozenset({"first", "other", "total", "name"})
+    visits = 0
+
+    def counted(reader):
+        def read(*args) -> None:
+            nonlocal visits
+            visits += 1
+            reader(*args)
+
+        return read
+
+    for name in ("_leaves", "_calls_and_literals"):
+        monkeypatch.setattr(units, name, counted(getattr(units, name)))
+
+    # 1. The bodies alone set the price of reading the file.
+    extract_units(_SEAMS.encode(), "Seams.java", windows=False, min_tokens=1)
+    bodies = visits
+    visits = 0
+    found = extract_units(_SEAMS.encode(), "Seams.java", min_tokens=1, min_statements=2)
+    windows = [unit for unit in found if unit.kind == "window"]
+    # 7 statements: 6 runs of two, 5 of three, 4 of four, 3 of five, 2 of six; all seven are the body itself.
+    assert len(windows) == 20, "step 1: every run of two to six statements is a window"
+
+    # 2. Each is the stream of the lines it spans, whichever statement it starts at.
+    for window in windows:
+        text = "".join(lines[window.start_line - 1 : window.end_line])
+        tokens = [("identifier" if t.isidentifier() else t, t) for t in _tokens(text)]
+        assert window.exact_hash == units._hash([t for _, t in tokens]), f"step 2: exact, {window.location}"
+        stream = units._renamed_stream(tokens, declared, profile)
+        assert window.renamed_hash == units._hash(stream), f"step 2: renamed, {window.location}: {stream}"
+        assert window.token_count == len(tokens), f"step 2: tokens, {window.location}"
+        assert window.skeleton == tuple(t for t in _tokens(text) if t in ("if", "return")), f"step 2: {window.location}"
+
+    # 3. THE ASSERTION -- the windows cost one more reading of the body, whatever their number.
+    assert visits <= 2 * bodies, f"step 3: {visits} nodes visited with windows, {bodies} without"
+
+
+def _tokens(text: str) -> list[str]:
+    """The tokens of a few simple Java lines."""
+    return re.findall(r'"|(?<=")\w+(?=")|\w+|\+=|[^\s\w]', re.sub(r"//.*", "", text))
+
+
 def _locations(report, kind: CloneKind) -> list[set[str]]:
     """The member locations of every class of one kind."""
     return [{member.location for member in clone.members} for clone in report.of_kind(kind)]
@@ -1927,6 +1995,22 @@ def test_a_focused_run_reads_the_unit_index(tmp_path: Path) -> None:
     assert _wire(gone.classes) == _wire(cold.classes), "step 4: the deleted copy is gone again"
 
 
+def test_a_focused_run_names_the_focus_files_it_did_not_read(tmp_path: Path) -> None:
+    """An ignored file yields no class, which must not read as "it copies nothing": the report says it did not look."""
+    workspace = _focus_workspace(tmp_path)
+    copy = workspace / "src" / "generated" / "Copy.java"
+    copy.parent.mkdir()
+    copy.write_text((workspace / "src" / "LogicA.java").read_text())
+    options = DupeOptions(kinds=(CloneKind.EXACT,), focus=("src/generated/Copy.java", "src/LogicA.java"))
+    assert find_duplication(workspace, options).unread_focus == [], "setup: both files are read"
+    (workspace / ".zembleignore").write_text("generated/\n")
+
+    report = find_duplication(workspace, options)
+    assert report.unread_focus == ["src/generated/Copy.java"], "the ignored one is named, the read one is not"
+    assert report.to_dict()["unread_focus"] == ["src/generated/Copy.java"], "on the wire too"
+    assert "not read" in format_report(report) and "src/generated/Copy.java" in format_report(report), "and in the text"
+
+
 def test_a_focused_run_parses_its_misses_first(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Workers are forked from this process, so the misses are parsed while it holds no rows; a raced row is parsed."""
     from zemble.dedup import detect
@@ -2059,7 +2143,16 @@ def test_a_lanes_focused_run_reads_its_bases_unit_index(tmp_path: Path) -> None:
     find_duplication(lane, options, embedder=BagOfWordsEmbedder())
     assert base_index.stat().st_mtime_ns == before, "step 5: the base's index stays untouched"
 
-    # 6. A failed extraction is no fact about the content: a lane never hands it to the base, and no lane reads the
+    # 6. The base root's ignore files hold for the lane, which has none of its own: what a server the lane runs leaves
+    #    there is no code of it, and a copy of the focus in it is no clone.
+    (base / ".zembleignore").write_text("/.run/\n")
+    (lane / ".run" / "today").mkdir(parents=True)
+    (lane / ".run" / "today" / "Copy.java").write_text((lane / focus[0]).read_text())
+    beside = find_duplication(lane, options, embedder=BagOfWordsEmbedder())
+    assert beside.analyzed_files == files, "step 6: THE ASSERTION -- the lane's run state is not scanned"
+    assert _wire(beside.classes) == _wire(edited.classes), "step 6: so the report stays what it was"
+
+    # 7. A failed extraction is no fact about the content: a lane never hands it to the base, and no lane reads the
     #    base's own failure as an answer.
     from zemble.dedup.unitcache import FileRow, UnitIndex, content_digest
 
@@ -2069,11 +2162,11 @@ def test_a_lanes_focused_run_reads_its_bases_unit_index(tmp_path: Path) -> None:
     failing.store([FileRow.of(rel, digest, None)])
     failing.close()
     later = UnitIndex(lane_of("later"), "a-signature")
-    assert later.known({rel: digest}) == set(), "step 6: THE ASSERTION -- one lane's failure never reaches the base"
+    assert later.known({rel: digest}) == set(), "step 7: THE ASSERTION -- one lane's failure never reaches the base"
     own = UnitIndex(base, "a-signature")
     own.store([FileRow.of(rel, digest, None)])
     own.close()
-    assert later.load({rel: digest}) == {}, "step 6: the base's own failure is never a lane's answer"
+    assert later.load({rel: digest}) == {}, "step 7: the base's own failure is never a lane's answer"
     later.close()
 
 

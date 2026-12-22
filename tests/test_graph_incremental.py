@@ -19,8 +19,9 @@ from pathlib import Path
 
 import pytest
 
+from zemble.graph.dependents import NameMove, Owed
 from zemble.graph.java import extract_java_file
-from zemble.graph.store import NameMove, Owed, build_graph, connect
+from zemble.graph.store import GraphStats, build_graph, connect
 
 CIRCLE = "src/main/java/com/example/core/Circle.java"
 HELPERS = "src/main/java/com/example/util/Helpers.java"
@@ -175,12 +176,14 @@ def test_java_edit_journey_matches_a_full_rebuild(
     _assert_matches_full_rebuild(workspace, scratch, "step 6 other-arity overload")
     assert stats.reresolved_files == 1, "step 6: a one-argument call cannot reach a two-argument overload"
 
-    # 7. An overload of the arity its callers write re-resolves every one of them.
+    # 7. An overload of the arity its callers write is asked about at every one of them, and re-resolves the two that
+    #    were sure. The two that already guessed between two methods of that name only count a third, where they are.
     three = "    public static int twice(int value) {\n        return value * 2;\n    }\n\n"
     extra.write_text(extra.read_text(encoding="utf-8").replace(one, three + one), encoding="utf-8")
     stats = build_graph(str(workspace), changed_paths=[extra])
     _assert_matches_full_rebuild(workspace, scratch, "step 7 same-arity overload")
-    assert stats.reresolved_files == 5, "step 7: the overload's file and the four files calling twice(x)"
+    assert stats.asked_edges == 4, "step 7: the calls of twice(x) in the four files the overload can reach"
+    assert stats.reresolved_files == 3, "step 7: the overload's file and the two callers that changed their answer"
 
     # 8. A field of the name is reached by no call: only the field's own file re-resolves.
     field = "    public static final double twice = 2;\n\n"
@@ -256,6 +259,224 @@ def test_a_moved_name_reaches_only_the_edges_its_move_can_change() -> None:
     owed = Owed({"m": method, "n": constructor}, {"F.java"})
     assert Owed.from_json(owed.to_json()) == owed, "a recorded debt reads back as it was"
     assert (method | NameMove.UNKNOWN) == NameMove.UNKNOWN, "an unknown move absorbs a known one"
+
+
+#: A world where one edit after another changes what an untouched file means, and nothing else in that file.
+REACHED = {
+    "base/Root.java": """package base;
+
+public class Root {
+    public int size() { return 0; }
+}
+""",
+    "base/Other.java": """package base;
+
+public class Other {
+    public int size(int a) { return a; }
+}
+""",
+    "base/Mid.java": """package base;
+
+public class Mid extends Root {
+}
+""",
+    "base/Leaf.java": """package base;
+
+public class Leaf extends Mid {
+    public int total() { return size(); }
+}
+""",
+    "base/Heir.java": """package base;
+
+public class Heir extends Root {
+    public int depth() { return 1; }
+}
+""",
+    "base/Palette.java": """package base;
+
+public enum Palette {
+    BLUE;
+    public String tag() { return name(); }
+}
+""",
+    "use/Reader.java": """package use;
+
+import base.Leaf;
+
+public class Reader {
+    int read(Leaf leaf) { return leaf.size(); }
+}
+""",
+    "use/Dotted.java": """package use;
+
+import base.Palette;
+
+public class Dotted {
+    String tag() { return Palette.RED.tag(); }
+    Object row() { return new Palette.Row(); }
+}
+""",
+    "use/Statics.java": """package use;
+
+import static base.Tools.*;
+
+public class Statics {
+    int twice() { return twice(2); }
+}
+""",
+    "use/Bystander.java": """package use;
+
+public class Bystander {
+    int own() { return get(); }
+    int get() { return 1; }
+}
+""",
+    "base/Shape.java": """package base;
+
+public interface Shape {
+    int sides();
+}
+""",
+    # An anonymous class of an interface is stored as implementing it, whichever word its source has.
+    "use/Drawn.java": """package use;
+
+import base.Shape;
+
+public class Drawn {
+    Shape square() {
+        return new Shape() {
+            public int sides() { return 4; }
+        };
+    }
+}
+""",
+    "py/shop.py": "class Basket:\n    def total(self):\n        return 1\n",
+    "py/till.py": """from py.shop import Purse as P
+
+
+def pay(purse: P):
+    return P().total()
+""",
+    # Its first mention of its subject is a type, the calls come later: an exercise edge names the first.
+    "src/test/java/test/OtherTest.java": """package test;
+
+import base.Other;
+
+public class OtherTest {
+    int zero() { return zero(1); }
+    int zero(int a) { return a; }
+    void takes(Other other) { }
+    int asks() { return new Other().size(1); }
+}
+""",
+    "src/test/java/test/WidgetTest.java": """package test;
+
+public class WidgetTest {
+    void nothing() { }
+}
+""",
+}
+
+#: Calls a member of `base.Root` through `Leaf` and `Mid`, writing the name of neither `Mid` nor `Root`.
+REACHED_BELOW = """package use;
+
+public class Below extends base.Leaf {
+    int run() { return this.size(); }
+}
+"""
+
+
+def test_every_way_an_edit_reaches_an_untouched_file_matches_a_full_rebuild(
+    graph_cache: Path, tmp_path: Path, either_batching: int
+) -> None:
+    """Supertypes, dotted names, constants, static owners, overrides, tests and packages land where a rebuild does."""
+    workspace, scratch = tmp_path / "ws", tmp_path / "scratch"
+    scratch.mkdir()
+    for relative, text in REACHED.items():
+        _write(workspace, relative, text)
+    build_graph(str(workspace))
+
+    def edit(step: str, relative: str, text: str) -> tuple[set[str], GraphStats]:
+        """Write one file, refresh, demand a rebuild's tables, and name the untouched files whose edges changed."""
+        before = _edges_by_file(workspace)
+        stats = build_graph(str(workspace), changed_paths=[_write(workspace, relative, text)])
+        _assert_matches_full_rebuild(workspace, scratch, step)
+        after = _edges_by_file(workspace)
+        return {path for path in before | after if before.get(path) != after.get(path)} - {relative}, stats
+
+    # 1. A supertype changes two levels above the receiver of a call: no name moved, yet the call loses its target.
+    changed, _ = edit("step 1 reshaped", "base/Mid.java", REACHED["base/Mid.java"].replace("Root", "Other"))
+    assert {"use/Reader.java", "base/Leaf.java"} <= changed, "step 1: the receiver's file and the heir's own call"
+    changed, _ = edit("step 1b reshaped back", "base/Mid.java", REACHED["base/Mid.java"])
+    assert {"use/Reader.java", "base/Leaf.java"} <= changed, "step 1b: and they find it again"
+
+    # 2. A constant and a nested type appear, written only behind a dot.
+    palette = REACHED["base/Palette.java"].replace("BLUE;", "BLUE, RED;\n    public static class Row { }")
+    changed, _ = edit("step 2 dotted", "base/Palette.java", palette)
+    assert changed == {"use/Dotted.java"}, "step 2: the file writing Palette.RED and Palette.Row"
+
+    # 3. The owner of a wildcard static import appears: the bare call that meant it never writes its name.
+    tools = "package base;\n\npublic class Tools {\n    public static int twice(int a) { return a * 2; }\n}\n"
+    changed, _ = edit("step 3 static owner", "base/Tools.java", tools)
+    assert changed == {"use/Statics.java"}, "step 3: the bare call finds it"
+
+    # 4. A supertype gains a method an heir already declares: the heir overrides it without writing anything new.
+    root = REACHED["base/Root.java"].replace("}\n}\n", "}\n    public int depth() { return 0; }\n}\n")
+    changed, _ = edit("step 4 override", "base/Root.java", root)
+    assert changed == {"base/Heir.java"}, "step 4: an OVERRIDES edge the heir's file did not have"
+
+    # 5. The subject a test is named after appears; the test's file never writes it.
+    changed, _ = edit("step 5 subject", "base/Widget.java", "package base;\n\npublic class Widget {\n}\n")
+    assert changed == {"src/test/java/test/WidgetTest.java"}, "step 5: the test type gains its subject"
+
+    # 6. A file joins a package named like a method everybody calls, and a method of that name comes up elsewhere: the
+    #    call that means its own class's method is asked again and stays, so its file is not resolved.
+    changed, stats = edit("step 6 package", "base/get/Thing.java", "package base.get;\n\nclass Thing {\n}\n")
+    assert (changed, stats.reresolved_files, stats.asked_edges) == (set(), 1, 0), "step 6: nothing calls a package"
+    changed, stats = edit(
+        "step 6b method", "base/Getter.java", "package base;\n\nclass Getter {\n    int get() { return 2; }\n}\n"
+    )
+    assert (changed, stats.reresolved_files) == (set(), 1), "step 6b: a call that keeps its answer resolves no file"
+    assert stats.asked_edges > 0, "step 6b: because it was asked"
+
+    # 7. A test's call loses its target, so its file is resolved from its stored rows: they are read in the order its
+    #    source gave them, and what it exercises still names the line that mentions it first.
+    other = REACHED["base/Other.java"].replace("size(int a) { return a; }", "size(int a, int b) { return a; }")
+    changed, _ = edit("step 7 exercise order", "base/Other.java", other)
+    assert "src/test/java/test/OtherTest.java" in changed, "step 7: the call no longer finds size(int)"
+
+    # 8. An interface becomes a class: what was stored as implementing it extends it, which only the source can say.
+    shape = REACHED["base/Shape.java"].replace("interface", "abstract class").replace("int sides", "abstract int sides")
+    changed, _ = edit("step 8 interface to class", "base/Shape.java", shape)
+    assert changed == {"use/Drawn.java"}, "step 8: the anonymous class extends it now"
+
+    # 8b. The middle of a hierarchy is deleted: a file two levels below loses a member it called through it, though no
+    #     name it writes moved and its own supertype is still there.
+    mid = workspace / "base/Mid.java"
+    below = _write(workspace, "use/Below.java", REACHED_BELOW)
+    build_graph(str(workspace), changed_paths=[below])
+    before = _edges_by_file(workspace)["use/Below.java"]
+    mid.unlink()
+    build_graph(str(workspace), changed_paths=[mid])
+    _assert_matches_full_rebuild(workspace, scratch, "step 8b deleted middle")
+    assert _edges_by_file(workspace)["use/Below.java"] != before, "step 8b: its call no longer reaches Root"
+
+    # 9. A type appears that a file knows under another name only.
+    purse = REACHED["py/shop.py"] + "\n\nclass Purse:\n    def total(self):\n        return 2\n"
+    changed, _ = edit("step 9 alias", "py/shop.py", purse)
+    assert changed == {"py/till.py"}, "step 9: the file that imports it under an alias"
+
+
+def _edges_by_file(root: Path) -> dict[str, Counter]:
+    """What a graph holds for each file, candidate counts aside: a count names no destination."""
+    connection = connect(str(root))
+    try:
+        found: dict[str, Counter] = {}
+        for row in connection.execute("SELECT file_path, src_id, dst_id, dst_name, kind, resolution FROM edges"):
+            found.setdefault(row["file_path"], Counter())[tuple(row)] += 1
+        return found
+    finally:
+        connection.close()
 
 
 def _sha(workspace: Path, relative: str) -> str:

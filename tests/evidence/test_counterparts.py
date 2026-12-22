@@ -48,6 +48,15 @@ class Adapter {
         report = architectural_candidates(tmp_path, ["Adapter.java", "Canonical.java"], graph)
         assert report["candidates"], "step 3: the tiny adapter is an architectural candidate"
         assert all(not c["equivalence_proven"] for c in report["candidates"]), "step 3: review remains explicit"
+        # 4. Only a file whose text documents a migration has its symbols read: a workspace has thousands that do not.
+        (tmp_path / "Unknown.txt").write_bytes(b"\xff\xfe")
+        asking = Mock(wraps=graph)
+        again = architectural_candidates(tmp_path, ["Adapter.java", "Canonical.java", "Unknown.txt"], asking)
+        assert again == report, (
+            "step 4: the same answer, and an unreadable file without symbols is no problem to report"
+        )
+        asked = [call.args[0] for call in asking.symbols_in_file.call_args_list]
+        assert asked == ["Adapter.java", "Unknown.txt"], "step 4: Canonical.java says nothing of a migration"
     finally:
         graph.close()
 

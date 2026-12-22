@@ -739,7 +739,10 @@ overlapping window lengths of one copied run into the single widest one.
 cost that follows the focus, not the workspace. It reports exactly the classes a
 whole run reports that have a member under a focus path -- same kinds, floors,
 keys, members and reasons -- and leaves every other class out. The JSON gains
-`"focus": [...]` (empty on a whole run); nothing else in the shape changes.
+`"focus": [...]` (empty on a whole run) and `"unread_focus": [...]`: the files the focus
+names that the scan left out (ignored, over the size cap, no code), and the focus files
+whose extraction failed. No class speaks for those, so "no duplicate" is not an answer
+about them. Nothing else in the shape changes.
 `--baseline`/`--save-baseline` are refused with it: a baseline would read every
 class it leaves out as resolved.
 
@@ -756,7 +759,7 @@ How it stays cheap:
 - **Vector mirror.** Logic mode needs every body's vector; an embedding server
   keeps no local copy, and fetching 57k vectors back from one took 22 s. They are
   mirrored in `dupes-vectors/` beside the index (the embedding cache's own store)
-  and swept once it holds more than twice what a run reads.
+  and swept once it holds more than twice what a run reads, at most once a day.
 - **Walk, not all-pairs.** A pair is a logic candidate when either body has the
   other among its `--logic-top-k` neighbours, and a class is the union of its
   accepted pairs. The walk starts at the focus bodies and, for every body it
@@ -775,6 +778,20 @@ protoblast and plumage:
 | whole workspace, before this mode | 326 s | 7.1 GB |
 | focused, cold (index and mirror empty) | 134-175 s | 0.9 GB |
 | focused, warm | 8 s | 0.8 GB |
+
+The same command in a lane of the zenit workspace (14,080 files, 2.8M units, 77,325 bodies;
+2026-12-22), focus = 6 to 12 Java files:
+
+| Run | Before | After |
+| --- | --- | --- |
+| about 330 changed files, their vectors already bought | 339 s | 7.6 s |
+| 63 changed files after a pull, 98 vectors to fetch | - | 7.1 s |
+| nothing changed | 10.8 s | 5.5 s |
+
+Before, the lane's own run state was scanned as code (each dev-server run leaves compiled
+bundles under a new path: 83% of the units extracted, 90% of the vectors bought), every
+statement window was hashed from its first token (15 times the tokens), the vector mirror
+was rewritten whole on every run, and 3.7M hashes were sorted to look a handful up.
 
 ## The MCP tool
 
