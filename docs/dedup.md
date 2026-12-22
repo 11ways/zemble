@@ -36,7 +36,9 @@ and changed control flow are allowed here; literal clone thresholds remain intac
 The current whole-workspace scan covers files with explicit deprecation evidence.
 Unreadable or oversized source files are named in `unreadable_files`.
 
-`--paths`, `--exclude`, `--min-files` and `--limit` bound this channel. Literal
+`--paths`, `--exclude`, `--min-files` and `--limit` bound this channel; the first two
+choose the files whose deprecation notes are read, never where a counterpart lives. The
+graph names the files, so the answer waits for no search index. Literal
 baselines and lane filtering are refused for architectural candidates. `all`
 continues to select the literal clone channels. Graph construction shares the
 same isolated, bounded worker as `home` and related reads.

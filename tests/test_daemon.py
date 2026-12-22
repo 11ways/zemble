@@ -227,8 +227,9 @@ async def test_every_command_answers(monkeypatch: pytest.MonkeyPatch, tmp_path: 
 
     monkeypatch.setattr(server.Daemon, "index_for", _index_for)
     monkeypatch.setattr(server.Daemon, "rebuild", _rebuild)
-    monkeypatch.setattr("zemble.graph.cli.ensure_graph", lambda path, **kwargs: None)
+    # The MCP module first: imported while `ensure_graph` is a stub, it would keep that stub for every later test.
     monkeypatch.setattr("zemble.graph.mcp.answer", lambda *args, **kwargs: '{"results": []}')
+    monkeypatch.setattr("zemble.graph.cli.ensure_graph", lambda path, **kwargs: None)
     # The evidence handlers are exercised for real over a socket below; here only dispatch is.
     monkeypatch.setattr(server, "_with_graph", lambda root, work, **kwargs: {"stubbed": True})
     monkeypatch.setattr(server, "_health_need_mb", lambda root: 1.0)
@@ -261,6 +262,62 @@ async def test_every_command_answers(monkeypatch: pytest.MonkeyPatch, tmp_path: 
 
     bad_args = await daemon.handle({"id": 3, "cmd": "ping", "args": []})
     assert not bad_args["ok"], "args must be an object"
+
+
+@pytest.mark.anyio
+async def test_architectural_candidates_never_wait_for_the_search_index(
+    tmp_path: Path, graph_cache: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A push waits 5 s for these notices; the graph names the files, so an index still loading holds nothing."""
+    from zemble.graph.store import build_graph
+
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "Canonical.java").write_text(
+        "class Canonical {\n  static int next(int a) { return a + 1; }\n}\n"
+    )
+    (tmp_path / "src" / "Old.java").write_text(
+        "class Old {\n  /** @deprecated Use {@link Canonical#next(int)}. */\n"
+        "  static int then(int a) { throw new Error(); }\n}\n"
+    )
+    build_graph(str(tmp_path), workers=1)
+    loading: list[dict] = []
+    never = asyncio.Event()
+
+    async def index_for(self: server.Daemon, args: dict) -> None:
+        loading.append(args)
+        await never.wait()
+
+    monkeypatch.setattr(server.Daemon, "index_for", index_for)
+    daemon = server.Daemon(watch=True)
+    async with asyncio.timeout(20):
+        response = await daemon.handle({"id": 1, "cmd": "architectural", "args": {"path": str(tmp_path)}})
+    assert response["ok"], response.get("error")
+    members = {tuple(member["file_path"] for member in c["members"]) for c in response["result"]["candidates"]}
+    assert members == {("src/Old.java", "src/Canonical.java")}, "the documented counterpart, paths as the caller's"
+    await asyncio.sleep(0)
+    assert len(loading) == 1, "the index is still loaded, for the watcher that keeps the graph current"
+
+    # `paths` and `exclude` choose the files whose documentation is read; one that keeps none is no "nothing found".
+    async def bounded(**bounds: list[str]) -> dict:
+        return await daemon.handle({"id": 3, "cmd": "architectural", "args": {"path": str(tmp_path), **bounds}})
+
+    assert (await bounded(paths=["src/Old.java"]))["result"]["candidates"], "the documented side is inside"
+    assert (await bounded(exclude=["Old.java"]))["result"]["candidates"] == [], "the documented side is left out"
+    assert "survives" in (await bounded(paths=["nowhere"]))["error"], "nothing was looked at"
+    await asyncio.sleep(0)
+    assert loading == [{"path": str(tmp_path)}], "one load for all these questions, narrowed by none of them"
+    for url in ("https://example.com/repo", "git://example.com/repo"):
+        refused = await daemon.handle({"id": 4, "cmd": "architectural", "args": {"path": url}})
+        assert not refused["ok"], f"{url} has no graph here, which is no empty answer: {refused}"
+    (load,) = daemon._beside.values()
+    daemon.shutdown()
+    await asyncio.wait([load], timeout=5)
+    assert load.cancelled(), "a daemon that stops does not wait for it either"
+    # A sub-directory reads its ancestor's graph, and only its own files of it.
+    (tmp_path / "other").mkdir()
+    nested = await daemon.handle({"id": 2, "cmd": "architectural", "args": {"path": str(tmp_path / "other")}})
+    assert nested["ok"] and nested["result"]["candidates"] == [], "nothing of the files beside it"
+    await daemon.graphs.close()
 
 
 @pytest.mark.anyio

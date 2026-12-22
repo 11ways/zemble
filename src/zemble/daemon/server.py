@@ -62,7 +62,7 @@ from zemble.embedding.base import Embedder
 from zemble.graph.facts import matches_facts_glob
 from zemble.graph.refresh import names_nothing, stamp
 from zemble.index import ZembleIndex
-from zemble.index.chunk_store import ChunkList, file_paths_of
+from zemble.index.chunk_store import ChunkList
 from zemble.index.create import change_set_moves_anything, tree_moves_anything
 from zemble.index.files import get_extensions
 from zemble.index.overlay import OverlayIndex, build_overlay, overlay_folder
@@ -74,6 +74,7 @@ from zemble.index.scope import (
     require_declared_scope,
 )
 from zemble.index.types import PreviousIndex
+from zemble.index.view import IndexView
 from zemble.index_cache import CacheKey, IndexCache, compute_cache_key
 from zemble.lane import Lane, mirrored_root
 from zemble.refusal import Refused
@@ -388,6 +389,8 @@ class Daemon:
         self.reporting = False
         self._rebuild_tasks: dict[CacheKey, asyncio.Task[dict[str, Any]]] = {}
         self._rebuild_changes: dict[CacheKey, set[Path] | None] = {}
+        #: The index loads nobody waits for (`watch_beside`), by root.
+        self._beside: dict[str, asyncio.Task[Any]] = {}
         #: What the pass running for a root rescans: its named paths, or None for the whole tree.
         self._rebuild_scope: dict[CacheKey, Sequence[Path] | None] = {}
         self._rebuild_graph: set[CacheKey] = set()
@@ -597,6 +600,26 @@ class Daemon:
             if view is not None:
                 return key, view
         return None
+
+    def watch_beside(self, args: dict[str, Any]) -> None:
+        """Load a root's index in the background unless it is resident, for the watcher that comes with it.
+
+        A command answered from the graph alone needs no index, but the index's watcher is what keeps that graph
+        current for the next question. The question's own `paths` and `exclude` bound its answer, never that index.
+        """
+        path = _root_of(args)
+        root = compute_cache_key(path, None, _content_types(None))[0]
+        watched = any(key[0] == root for key in self.watchers)
+        if not self.watch_enabled or is_git_url(path) or watched or root in self._beside:
+            return
+
+        def loaded(done: asyncio.Task[Any]) -> None:
+            self._beside.pop(root, None)
+            if not done.cancelled() and (error := done.exception()) is not None:
+                logger.warning("index of %s was not loaded beside a graph question: %s", root, error)
+
+        task = self._beside[root] = asyncio.create_task(self.index_for({"path": path}))
+        task.add_done_callback(loaded)
 
     def _ensure_watcher(self, cache_key: CacheKey) -> None:
         """Start watching a local root the first time it is served; a lane's watch honours its walk's mirrored root."""
@@ -1035,7 +1058,7 @@ class Daemon:
         from zemble.workspace import resolve_home_root
 
         prepared = {**args, "path": str(resolve_home_root(_root_of(args)))} if command == "home" else args
-        if command in {"search", "find_related", "home", "explain", "stats", "architectural"}:
+        if command in {"search", "find_related", "home", "explain", "stats"}:
             async with asyncio.timeout_at(deadline):
                 cache_key, _index = await self.index_for(prepared)
             mark_root_used(cache_key[0])
@@ -1333,7 +1356,7 @@ class Daemon:
         for watcher in list(self.watchers.values()):
             watcher.stop()
         self.watchers.clear()
-        for task in self._watch_tasks.values():
+        for task in (*self._watch_tasks.values(), *self._beside.values()):
             task.cancel()
         self.stop_event.set()
 
@@ -1689,14 +1712,24 @@ async def _cmd_architectural(daemon: Daemon, args: dict[str, Any]) -> Any:
     """Reviewable architectural evidence alongside, never inside, literal clone classes."""
     from zemble.dedup.architectural import architectural_candidates
 
-    _key, index = await daemon.index_for(args)
-    files = sorted({index._public_path(path) for path in set(file_paths_of(index.chunks))})
-    return await daemon.with_graph(
-        _root_of(args),
-        lambda graph: architectural_candidates(
-            Path(_root_of(args)), files, graph, int(args.get("limit", 100)), int(args.get("min_files", 1))
-        ),
-    )
+    root = _root_of(args)
+    lead = os.path.realpath(root) + os.sep
+    paths, exclude = _patterns(args.get("paths")), _patterns(args.get("exclude"))
+    view = IndexView.build(None, paths, exclude) or IndexView()
+
+    def scan(graph: Any) -> dict:
+        # The graph's own files: any other holds no symbol, so the index is not waited for to name them (a fresh
+        # daemon loads a large one in 6 to 10 s, longer than a push waits for these notices).
+        inside = [path[len(lead) :] for path, _is_test in graph.source_files() if path.startswith(lead)]
+        files = [file for file in inside if view.keeps(file)]
+        if (paths or exclude) and not files:
+            raise ValueError(f"No file of the graph under {root} survives paths={list(paths)} exclude={list(exclude)}")
+        limit, min_files = int(args.get("limit", 100)), int(args.get("min_files", 1))
+        return architectural_candidates(Path(root), sorted(files), graph, limit, min_files)
+
+    payload = await daemon.with_graph(root, scan)
+    daemon.watch_beside(args)
+    return payload
 
 
 COMMANDS: dict[str, Handler] = {

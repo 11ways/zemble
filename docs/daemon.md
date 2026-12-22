@@ -249,12 +249,13 @@ while the daemon was down, not during a cold build, not while the watches were r
 and the rescan is what finds those edits. A watcher rebuild that arrives while the root's
 first load or build is still running waits for it instead of being skipped.
 
-A cold request for a root that has a compatible stored index is answered from that index
-as it is, without first bringing it up to date: the up-to-date generation follows from that
+A cold request for a root that has a compatible stored index is answered from that index as
+it is, without first bringing it up to date: the up-to-date generation follows from that
 rescan, beside the one being served. On the zenit workspace this took a cold `dupes --kind
-architectural` from 58 s (past the push hook's 60 s limit) to the time of loading the stored
-index. A daemon without watching (`watch=False`) keeps building first, since nothing else
-would ever catch its index up.
+architectural` from 58 s (past the push hook's 60 s limit) to the time of loading the
+stored index; since 2026-12-22 that command reads the graph alone, and the index is loaded
+after its answer, for the watcher that keeps the graph current. A daemon without watching
+(`watch=False`) keeps building first, since nothing else would ever catch its index up.
 
 Events have a 500 ms debounce, but the callback only records paths and returns.
 Rebuilding waits for two seconds of relevant-event quiet, checked again after waiting
