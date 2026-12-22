@@ -68,6 +68,8 @@ STAMP_REFRESH_DAYS = 7
 #: Stamps one write transaction of a lookup or report writes, so a buyer waits on the writer for
 #: milliseconds, not for a whole batch (measured in docs/embed-server.md).
 STAMPS_PER_TRANSACTION = 250
+#: Vectors one query of a bulk read returns.
+_READ_CHUNK = 500
 
 #: The upsert every stamping path shares: a new hash gets today, an existing stamp only once it is stale.
 _STAMP_UPSERT_CONFLICT = (
@@ -369,6 +371,18 @@ class EmbeddingCache:
         sliced = np.frombuffer(wider[0], dtype=np.float32)[:dims]
         return normalize_rows(sliced.reshape(1, -1))[0]
 
+    def stored(self, digests: Iterable[str], dims: int) -> Iterator[tuple[str, np.ndarray]]:
+        """Yield the vectors held at exactly this width for these text hashes; :meth:`get` also slices a wider one."""
+        ordered = sorted(set(digests))
+        for start in range(0, len(ordered), _READ_CHUNK):
+            chunk = ordered[start : start + _READ_CHUNK]
+            marks = ",".join("?" * len(chunk))
+            query = f"SELECT text_sha256, vec FROM embeddings WHERE dims = ? AND text_sha256 IN ({marks})"  # noqa: S608
+            with self._lock:
+                rows = self._connection.execute(query, (dims, *chunk)).fetchall()
+            for digest, vector in rows:
+                yield digest, np.frombuffer(vector, dtype=np.float32)
+
     def covered(self, digests: list[str], dims: int) -> set[str]:
         """Return which of these text hashes already have a usable vector at this width.
 
@@ -400,7 +414,9 @@ class EmbeddingCache:
             self._connection.execute("CREATE TEMP TABLE IF NOT EXISTS wanted (digest TEXT PRIMARY KEY)")
             self._connection.execute("DELETE FROM wanted")
             self._connection.executemany(
-                "INSERT OR IGNORE INTO wanted (digest) VALUES (?)", [(digest,) for digest in digests]
+                # In key order: appended to the table's index and read back along the embeddings' own.
+                "INSERT OR IGNORE INTO wanted (digest) VALUES (?)",
+                [(digest,) for digest in sorted(digests)],
             )
 
     def _held_wanted(self) -> list[tuple[str, int]]:
@@ -722,8 +738,16 @@ class CachingEmbedder:
         first_position: dict[str, int] = {}
         duplicates: list[tuple[int, int]] = []
 
-        served: list[str] = []
+        # Nearly every text of a clone report is held (77k of 77k), so those are read in bulk; `get` answers the rest.
+        places: dict[str, list[int]] = {}
         for position, digest in enumerate(digests):
+            places.setdefault(digest, []).append(position)
+        served: list[str] = []
+        for digest, vector in self.cache.stored(places, dims):
+            result[places.pop(digest)] = vector
+            served.append(digest)
+        for position in sorted(position for unread in places.values() for position in unread):
+            digest = digests[position]
             cached = self.cache.get(digest, dims)
             if cached is not None:
                 result[position] = cached

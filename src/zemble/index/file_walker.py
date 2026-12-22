@@ -401,10 +401,12 @@ def ignored_prefix(
 
 
 def _is_ignored(relative_path: str, is_dir: bool, specs: list[IgnoreSpec]) -> tuple[bool, bool]:
-    """Check if a root-relative path is ignored by any of the provided ignore specs."""
-    ignored = False
-    found = False
-    for ignore_spec in specs:
+    """Check if a root-relative path is ignored by any of the provided ignore specs.
+
+    The last pattern that matches decides, so they are read from the last one back. A base root whose ignore file
+    starts with `*` matches every path of its lanes, and read forwards each one ran through all the patterns after it.
+    """
+    for ignore_spec in reversed(specs):
         relative_str = relative_path[ignore_spec.base_offset :]
         # We need to add a trailing slash. Gitignore matches dirs as trailing '/'.
         if is_dir:
@@ -413,12 +415,11 @@ def _is_ignored(relative_path: str, is_dir: bool, specs: list[IgnoreSpec]) -> tu
         if ignore_spec.prefilter is not None and ignore_spec.prefilter.search(relative_str) is None:
             continue
 
-        for prepared in ignore_spec.patterns:
+        for prepared in reversed(ignore_spec.patterns):
             if prepared.pattern.match_file(relative_str) is not None:
-                ignored = prepared.include
-                found = not ignored and prepared.bypasses_extensions
+                return prepared.include, not prepared.include and prepared.bypasses_extensions
 
-    return ignored, found
+    return False, False
 
 
 def _walk(

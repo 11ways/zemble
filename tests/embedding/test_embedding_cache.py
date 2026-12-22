@@ -230,3 +230,32 @@ def test_coverage_probes_the_key_once_per_text_and_never_scans_the_store(tmp_pat
     lookup = next(statement for statement in statements if statement.startswith("SELECT w.digest"))
     plan = [row[3] for row in cache._connection.execute(f"EXPLAIN QUERY PLAN {lookup}")]
     assert not any(step.startswith("SCAN e") for step in plan), f"step 2: the store is never scanned: {plan}"
+
+
+def test_held_texts_are_read_in_bulk_and_every_row_is_the_text_s_own(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A clone report reads 77k held vectors: no query of their own, duplicates and a wider vector still answered."""
+    inner = CountingEmbedder()
+    embedder = CachingEmbedder(inner, "stub:bulk", tmp_path)
+    texts = [f"text {i}" for i in range(1203)]
+    first = embedder.embed_documents(texts)
+    inner.document_batches.clear()
+    single: list[str] = []
+    get = EmbeddingCache.get
+
+    def counted(self: EmbeddingCache, digest: str, dims: int) -> np.ndarray | None:
+        single.append(digest)
+        return get(self, digest, dims)
+
+    monkeypatch.setattr(EmbeddingCache, "get", counted)
+
+    mixed = [texts[7], "new", texts[1202], texts[7], "new", *texts[100:900]]
+    rows = embedder.embed_documents(mixed)
+    where = {text: index for index, text in enumerate(texts)}
+    for position, text in enumerate(mixed):
+        if text in where:
+            assert np.array_equal(rows[position], first[where[text]]), f"row {position} is {text}'s vector"
+    assert np.array_equal(rows[1], rows[4]), "one new text, one vector"
+    assert set(single) == {cache_key("new")}, "only the new text is asked for on its own"
+    assert inner.document_batches == [["new"]], "and only it is bought, once"

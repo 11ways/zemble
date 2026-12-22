@@ -1,3 +1,4 @@
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -317,3 +318,33 @@ def test_the_watcher_judges_a_lane_once_and_a_directory_once_per_burst(
     looks.clear()
     assert not rules.matches(lane / "alpha/src/again.py"), "step 3: the lane still is one"
     assert looks == ["lanes/one/alpha/src/again.py"], "step 3: an old verdict is judged again"
+
+
+def test_the_last_matching_ignore_pattern_decides_and_no_other_is_asked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A base root's `*` matches every path of its lanes: read forwards, each ran through all the patterns after it."""
+    from zemble.index import file_walker
+
+    (tmp_path / ".gitignore").write_text("*\n!/src/\n!/src/**\n*.log\n!keep.log\n", encoding="utf-8")
+    specs = file_walker._root_specs(tmp_path, mirrored_root=tmp_path)
+    prepared = specs[-1].patterns
+    asked: list[object] = []
+
+    class Counted:
+        def __init__(self, pattern: object) -> None:
+            self.pattern = pattern
+
+        def match_file(self, path: str) -> object:
+            asked.append(self.pattern)
+            return self.pattern.match_file(path)
+
+    counted = tuple(replace(one, pattern=Counted(one.pattern)) for one in prepared)
+    specs[-1] = replace(specs[-1], patterns=counted)
+    expected = {"src/a.py": False, "src/deep/b.py": False, "src/x.log": True, "src/keep.log": False, "other/c.py": True}
+    for path, ignored in expected.items():
+        forwards = [one.include for one in prepared if one.pattern.match_file(path) is not None]
+        asked.clear()
+        assert file_walker._is_ignored(path, False, specs)[0] is ignored is forwards[-1], path
+        matching = [index for index, one in enumerate(prepared) if one.pattern.match_file(path) is not None]
+        assert len(asked) == len(prepared) - matching[-1], f"{path}: nothing before the deciding pattern is asked"
