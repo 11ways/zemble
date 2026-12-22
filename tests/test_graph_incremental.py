@@ -466,6 +466,17 @@ def test_every_way_an_edit_reaches_an_untouched_file_matches_a_full_rebuild(
     changed, _ = edit("step 9 alias", "py/shop.py", purse)
     assert changed == {"py/till.py"}, "step 9: the file that imports it under an alias"
 
+    # 10. Another repository's template takes a path two others share: a page naming none of the three counts it too.
+    #     Only a template's registration says so, no name the page writes.
+    page = '{% extend "else:layout/base" %}\n<p>page</p>\n'
+    for repository in ("one", "two"):
+        base = _write(workspace, f"{repository}/src/common/templates/layout/base.hwk", "<main>base</main>\n")
+        build_graph(str(workspace), changed_paths=[base])
+    _write(workspace, "three/src/common/templates/page.hwk", page)
+    build_graph(str(workspace))
+    _, stats = edit("step 10 third template", "four/src/common/templates/layout/base.hwk", "<main>base</main>\n")
+    assert stats.reresolved_files == 2, "step 10: the new template and the page that writes its path"
+
 
 def _edges_by_file(root: Path) -> dict[str, Counter]:
     """What a graph holds for each file, candidate counts aside: a count names no destination."""
