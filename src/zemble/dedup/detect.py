@@ -17,7 +17,7 @@ from zemble.dedup.homes import judge_classes
 from zemble.dedup.idioms import holed_classes, idiom_classes
 from zemble.dedup.ignore import apply_ignores, find_ignore_files
 from zemble.dedup.languages import profile_for, shape_languages, supported_extensions
-from zemble.dedup.model import CloneClass, CloneKind, DupeReport, Lane, PairReason, Unit
+from zemble.dedup.model import CloneClass, CloneKind, DupeReport, Lane, LostDeclaration, PairReason, Unit
 from zemble.dedup.reimplements import (
     Architecture,
     forwarding_classes,
@@ -156,6 +156,8 @@ class _Extraction:
     shaped: list[Unit] = field(default_factory=list)
     #: Idiom and vocabulary sites.
     sites: list[Unit] = field(default_factory=list)
+    #: Members the grammar lost.
+    lost: list[LostDeclaration] = field(default_factory=list)
     #: The root's frozen globs, key arguments and source sets; the defaults when it declares none.
     settings: ShapeSettings = field(default_factory=ShapeSettings)
     #: What reading those settings had to say (a broken `home.toml`).
@@ -227,10 +229,7 @@ def _extract_full_batch(payload: tuple[list[tuple[str, str]], dict[str, object]]
 
 def _extract_row_batch(payload: tuple[list[tuple[str, str]], dict[str, object]]) -> list[FileRow]:
     """Worker entry point: every file of a batch as its compact unit-index row."""
-    return [
-        FileRow.of(relative, digest, extracted.units if extracted is not None else None)
-        for relative, digest, extracted in _extract_full_batch(payload)
-    ]
+    return [FileRow.of(relative, digest, extracted) for relative, digest, extracted in _extract_full_batch(payload)]
 
 
 def _batches(jobs: list[tuple[str, str]], size: int) -> Iterator[list[tuple[str, str]]]:
@@ -310,8 +309,9 @@ def collect_units(root: Path, options: DupeOptions) -> _Extraction:
             extraction.units.extend(extracted.units)
             extraction.shaped.extend(extracted.shaped)
             extraction.sites.extend(extracted.sites)
+            extraction.lost.extend(extracted.lost)
         if options.wants_logic and digest:
-            rows.append(FileRow.of(relative, digest, extracted.units if extracted is not None else None))
+            rows.append(FileRow.of(relative, digest, extracted))
     if rows:
         # The index serves the focused clone lane, whose extraction never names the sub-body requests.
         index_options = _extract_options(options, include_text=True, shapes=False)
@@ -876,6 +876,7 @@ def _whole_run(root: Path, options: DupeOptions, embedder: Embedder | None) -> _
     classes.extend(shaped)
     report.notes.extend(notes)
     _hand_back(report, options, extraction)
+    report.lost = extraction.lost
     return _Found(report, classes, _unit_paths(extraction))
 
 
@@ -1092,6 +1093,7 @@ def _focused_run(root: Path, options: DupeOptions, embedder: Embedder | None) ->
         if found is None:
             bodies = sum(unit.is_body for unit in extraction.units)
             report = _report(root, options, extraction.files, extraction.failed, len(extraction.units), bodies)
+            report.lost = extraction.lost
             found = _Found(report, [], [], extraction.failed)
         found.classes.extend(clone for clone in classes if _touches(clone, focus))
         found.failed = [*found.failed, *extraction.failed]
@@ -1133,6 +1135,7 @@ def _focused_clone_run(
         f"focus: {len(focus)} file(s); {indexed.extracted} of {indexed.files} file(s) extracted, "
         "the rest read from the unit index"
     )
+    report.lost = [lost for row in rows for lost in row.lost]
     classes: list[CloneClass] = []
     if CloneKind.EXACT in options.kinds or CloneKind.RENAMED in options.kinds:
         universe = _literal_universe(root, options, indexed, focus, extract_options)

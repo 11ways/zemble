@@ -1,7 +1,7 @@
 """The Java language profile.
 
-The parser accessor is shared with the symbol graph (:func:`zemble.graph.java.java_parser`),
-but nothing else is: the graph answers "what does this file declare", this module answers
+The parser is shared with the symbol graph (:mod:`zemble.languages.java_source`), but nothing else
+is: the graph answers "what does this file declare", this module answers
 "what does this file's code look like once names stop mattering".
 """
 
@@ -24,8 +24,8 @@ from zemble.dedup.languages.base import (
     VocabularyFact,
     node_text,
 )
-from zemble.graph.java import java_parser
 from zemble.languages.catalog import JAVA_BLOCK_KINDS
+from zemble.languages.java_source import declared_bodies, java_parser
 
 _CALLABLE_KINDS = {
     "method_declaration": "method",
@@ -35,7 +35,15 @@ _CALLABLE_KINDS = {
 }
 _INITIALIZER_TYPES = frozenset({"static_initializer", "block"})
 _MEMBER_KINDS = {**_CALLABLE_KINDS, **dict.fromkeys(_INITIALIZER_TYPES, "initializer")}
-_TYPE_DECLARATIONS = frozenset({"class_declaration", "interface_declaration", "enum_declaration", "record_declaration"})
+_TYPE_DECLARATIONS = frozenset(
+    {
+        "class_declaration",
+        "interface_declaration",
+        "enum_declaration",
+        "record_declaration",
+        "annotation_type_declaration",
+    }
+)
 _CONTROL_KEYWORDS = frozenset(
     {
         "if",
@@ -904,4 +912,5 @@ JAVA = LanguageProfile(
         }
     ),
     shapes=_SHAPES,
+    declared_bodies=declared_bodies,
 )

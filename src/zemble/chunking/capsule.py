@@ -202,16 +202,16 @@ class RepoRelativePaths:
         return found
 
 
-def _text(node: Node | None) -> str:
+def _text(node: Node | None, data: bytes) -> str:
     """Return a node's source text, collapsed to single spaces."""
-    if node is None or node.text is None:
+    if node is None:
         return ""
-    return _WHITESPACE.sub(" ", node.text.decode("utf-8", errors="replace")).strip()
+    return _WHITESPACE.sub(" ", data[node.start_byte : node.end_byte].decode("utf-8", errors="replace")).strip()
 
 
-def _child_name(node: Node) -> str:
+def _child_name(node: Node, data: bytes) -> str:
     """Return the ``name`` field of a node, or an empty string."""
-    return _text(node.child_by_field_name("name"))
+    return _text(node.child_by_field_name("name"), data)
 
 
 def _path_words(file_path: str) -> str:
@@ -247,6 +247,11 @@ class FileContext:
         self._line_offsets = offsets
 
     @property
+    def data(self) -> bytes:
+        """The encoded source every node's offsets count in."""
+        return self._data
+
+    @property
     def is_java(self) -> bool:
         """Whether the Java-specific capsule lane applies."""
         return self.language == "java"
@@ -278,7 +283,7 @@ class FileContext:
             return ""
         for child in self.root.children:
             if child.type == "package_declaration":
-                return _text(child).rstrip(";")
+                return _text(child, self._data).rstrip(";")
         return ""
 
     @cached_property
@@ -290,26 +295,26 @@ class FileContext:
         for child in self.root.children:
             if child.type != "import_declaration":
                 continue
-            text = _text(child).rstrip(";")
+            text = _text(child, self._data).rstrip(";")
             simple = text.rsplit(".", 1)[-1].strip()
             if simple and simple != "*" and simple not in names:
                 names.append(simple)
         return names
 
 
-def _java_type_label(node: Node) -> str:
+def _java_type_label(node: Node, data: bytes) -> str:
     """Render one Java type declaration as ``class Foo extends Bar implements Baz``."""
-    parts = [_JAVA_TYPE_NODES[node.type], _child_name(node)]
+    parts = [_JAVA_TYPE_NODES[node.type], _child_name(node, data)]
     superclass = node.child_by_field_name("superclass")
     if superclass is not None:
-        parts.append(_text(superclass))
+        parts.append(_text(superclass, data))
     interfaces = node.child_by_field_name("interfaces")
     if interfaces is not None:
-        parts.append(_text(interfaces))
+        parts.append(_text(interfaces, data))
     return " ".join(part for part in parts if part)
 
 
-def _generic_definition_label(node: Node) -> str:
+def _generic_definition_label(node: Node, data: bytes) -> str:
     """Render a definition node from a non-Java grammar as ``kind name``, or nothing."""
     node_type = node.type
     for suffix in _GENERIC_SUFFIXES:
@@ -318,11 +323,11 @@ def _generic_definition_label(node: Node) -> str:
             break
     if not any(stem in node_type for stem in _GENERIC_STEMS):
         return ""
-    name = _child_name(node)
+    name = _child_name(node, data)
     return f"{node_type.replace('_', ' ')} {name}".strip() if name else ""
 
 
-def _annotations(node: Node) -> str:
+def _annotations(node: Node, data: bytes) -> str:
     """Return the annotations declared on a Java member, space separated."""
     modifiers = node.child_by_field_name("modifiers")
     if modifiers is None:
@@ -332,11 +337,11 @@ def _annotations(node: Node) -> str:
                 break
     if modifiers is None:
         return ""
-    names = [_text(child) for child in modifiers.children if child.type.endswith("annotation")]
+    names = [_text(child, data) for child in modifiers.children if child.type.endswith("annotation")]
     return " ".join(name for name in names if name)
 
 
-def _java_member_signature(node: Node) -> str:
+def _java_member_signature(node: Node, data: bytes) -> str:
     """Return a member's signature: everything up to its body, annotations removed."""
     body = node.child_by_field_name("body") or node.child_by_field_name("value")
     end = body.start_byte if body is not None else node.end_byte
@@ -345,9 +350,9 @@ def _java_member_signature(node: Node) -> str:
         if child.start_byte >= end:
             break
         if child.type == "modifiers":
-            pieces.extend(_text(part) for part in child.children if not part.type.endswith("annotation"))
+            pieces.extend(_text(part, data) for part in child.children if not part.type.endswith("annotation"))
             continue
-        pieces.append(_text(child))
+        pieces.append(_text(child, data))
     signature = _WHITESPACE.sub(" ", " ".join(piece for piece in pieces if piece)).strip().rstrip(";")
     return _SPACE_BEFORE_BRACKET.sub(r"\1", signature)[:_MAX_SIGNATURE_CHARS]
 
@@ -403,10 +408,10 @@ def capsule(chunk: Chunk, file_context: FileContext, level: CapsuleLevel = Capsu
     if file_context.is_java:
         if file_context.package:
             segments.append(file_context.package)
-        types = [_java_type_label(node) for node in chain if node.type in _JAVA_TYPE_NODES]
+        types = [_java_type_label(node, file_context.data) for node in chain if node.type in _JAVA_TYPE_NODES]
         member = next((node for node in reversed(chain) if node.type in _JAVA_MEMBER_NODES), None)
     else:
-        types = [label for node in chain if (label := _generic_definition_label(node))]
+        types = [label for node in chain if (label := _generic_definition_label(node, file_context.data))]
         member = None
 
     if types:
@@ -446,8 +451,8 @@ def _member_segments(member: Node | None, chunk: Chunk, file_context: FileContex
     """Return the FULL-level segments: the member's annotations, its signature, its used imports."""
     segments = []
     if member is not None:
-        segments.append(_annotations(member))
-        segments.append(_java_member_signature(member))
+        segments.append(_annotations(member, file_context.data))
+        segments.append(_java_member_signature(member, file_context.data))
     used = _used_imports(file_context, chunk.content)
     if used:
         segments.append(f"uses {' '.join(used)}")

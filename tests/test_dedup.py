@@ -2050,6 +2050,59 @@ def test_a_focused_run_names_the_focus_files_it_did_not_read(tmp_path: Path) -> 
     assert all(word in unread[path] for path, word in expected.items()), unread
 
 
+def test_a_report_names_the_members_the_grammar_lost(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A member swallowed by a broken parse has no unit, which must not read as "it copies nothing"."""
+    from zemble.languages import java_source
+
+    workspace = _focus_workspace(tmp_path)
+    (workspace / "src" / "Parts.java").write_text(
+        """class Parts {
+    static byte @NonNull [] joined(byte @NonNull [] @NonNull ... parts) {
+        Output out = new Output(Arrays.stream(parts).mapToInt(part -> part.length).sum());
+        for (byte[] part : parts) out.write(part);
+        return out.bytes();
+    }
+    static { boot(); }
+    void after() { run(); }
+}
+"""
+    )
+    options = DupeOptions(kinds=(CloneKind.EXACT,), focus=("src/LogicA.java",), jobs=1)
+
+    # 1. With the grammar on its own two members go, and the report names them, although the focus is on another file.
+    rules = java_source._RULES
+    monkeypatch.setattr(java_source, "_RULES", ())
+    report = find_duplication(workspace, options)
+    expected = [
+        {"file_path": "src/Parts.java", "start_line": 2, "end_line": 6, "name": "Parts.joined"},
+        {"file_path": "src/Parts.java", "start_line": 7, "end_line": 7, "name": "Parts.<initializer>"},
+    ]
+    assert report.to_dict()["lost_declarations"] == expected, "step 1: those alone; the one behind them is read"
+    assert report.unread_focus == {}, "step 1: the focus file itself is read"
+    assert "the grammar lost 2 member(s)" in format_report(report), "step 1: and in the text"
+    assert "Parts.joined (src/Parts.java:2)" in format_report(report), "step 1: by name and place"
+
+    # 2. The unit index remembers it, and every other kind of run says the same.
+    again = find_duplication(workspace, options)
+    assert any(" 0 of " in note for note in again.notes), "setup: nothing is parsed again"
+    assert again.lost == report.lost, "step 2: from the index"
+    for other in (replace(options, focus=()), replace(options, kinds=(CloneKind.VOCABULARY,))):
+        assert find_duplication(workspace, other).lost == report.lost, f"step 2: {other.kinds} {other.focus}"
+
+    # 3. A file whose braces do not pair either is lost whole.
+    (workspace / "src" / "Parts.java").write_text("class Parts {\n    void joined() { run(;\n}\n")
+    torn = find_duplication(workspace, options)
+    assert [(lost.name, lost.start_line, lost.end_line) for lost in torn.lost] == [("", 1, 4)], "step 3"
+    assert "the whole file (src/Parts.java:1)" in format_report(torn), "step 3: said as that"
+
+    # 4. Read with the rules, the same source loses nothing.
+    monkeypatch.setattr(java_source, "_RULES", rules)
+    (workspace / "src" / "Parts.java").write_text(
+        "class Parts {\n    byte[] joined(byte @NonNull [] @NonNull ... parts) { return all(parts); }\n}\n"
+    )
+    assert find_duplication(workspace, options).lost == [], "step 4"
+
+
 def test_a_focused_run_parses_its_misses_first(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Workers are forked from this process, so the misses are parsed while it holds no rows; a raced row is parsed."""
     from zemble.dedup import detect

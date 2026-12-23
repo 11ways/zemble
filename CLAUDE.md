@@ -12,7 +12,8 @@ status table with every measured number; read it first.
   `chunking/` (tree-sitter chunking, `capsule.py`), `ranking/`, `search.py`,
   `embedding/` (Embedder seam, providers, sqlite cache), `rerank/`, `languages/`
   (one `LanguageSpec` per bundled grammar: declaration/call node kinds plus path
-  expressions; the home of every grammar-specific fact outside the Java and hwk lanes),
+  expressions; the home of every grammar-specific fact outside the Java and hwk lanes;
+  `java_source.py` is the one way Java is parsed),
   `graph/` (Java + hwk extractors, `generic.py` spec-driven extractor for every other
   grammar, resolver, sqlite store, `facts.py` overlay, provider),
   `evidence/` (explain/outline/signatures), `dedup/`, `home/`, `daemon/`

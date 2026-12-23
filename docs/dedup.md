@@ -700,6 +700,19 @@ and never repeat a body's own full statement list.
 Anonymous and local classes are part of their enclosing body's token stream
 rather than units of their own.
 
+## Java the grammar rejects
+
+tree-sitter-java 0.23.5, its newest release, rejects an annotation before varargs
+(`String @NonNull ... names`), `when` used as a name, a qualified name in a record pattern
+(`case Rule.Cooldown(int turns)`), several patterns in one label (`case A _, B _`), a comment
+opener behind an escape in a text block, and Manifold's `#if` lines. Its recovery then swallows
+the methods that follow. `case Rule.Always()` it reads as a call, without an error.
+`zemble.languages.java_source` parses such a file once more from a text of the same length the
+grammar does read; the graph, the clone units and the chunker share that
+parser, and cut every name and token from the file itself. A file the grammar reads is never
+rewritten. What is lost all the same is told by the braces, read without the grammar, and named
+in `lost_declarations`.
+
 ## Ranking
 
 `score = tokens x copies x files`, the weighting `zenit-dev duplication` uses
@@ -747,6 +760,12 @@ and the focus files whose extraction failed. No class speaks for those, so "no d
 not an answer about them; every other named file was read. `"unread_reasons": {path: why}`
 says why for each, an ignored one with the pattern and the ignore file it stands in. Nothing
 else in the shape changes.
+
+Every run, focused or whole, also carries `"lost_declarations": [...]`: each member with a body
+that the grammar lost in a file it did read (`file_path`, `name`, `start_line`, `end_line`; an
+empty name is a file whose members cannot be told apart either). It has no unit, so no class
+speaks for it, and a copy in it is found by nobody. Only Java can tell (see Java the grammar
+rejects); the text names the first ten in a note.
 `--baseline`/`--save-baseline` are refused with it: a baseline would read every
 class it leaves out as resolved.
 
@@ -976,6 +995,8 @@ never walked at all.
   refused in money before a single body is sent, and `--yes` (or
   `ZEMBLE_EMBED_CONFIRM=1`) is what buys it anyway. The refusal is the answer on
   both surfaces - the CLI exits with it, the MCP tool returns it as its text.
+- Two type headers or two arguments behind one `#if` cannot both be read: the one a compile
+  without any symbol takes is, so a body written inside the other argument is in no unit.
 - A file that fails to parse is counted in `failed_files` and named in a note,
   never silently dropped: 15 files on javaweb, `gradle-wrapper.jar` among them,
   reach the scan through a negated gitignore rule and show up there.

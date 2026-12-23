@@ -19,6 +19,9 @@ _SECTION_TITLES = {
     CloneKind.VOCABULARY: "VOCABULARY (one value or value set declared in several places)",
 }
 
+#: How many lost members a note names before it only counts them; the JSON lists every one.
+_MAX_LOST_EXAMPLES = 10
+
 _LANE_TITLES = {
     Lane.PRODUCTION: "PRODUCTION (every copy outside a test source set)",
     Lane.MIXED: "MIXED (production and test copies of the same code)",
@@ -55,6 +58,10 @@ def scan_notes(report: DupeReport) -> list[str]:
     if report.unread_focus:
         unread = "; ".join(f"{path} ({why})" for path, why in report.unread_focus.items())
         notes.append(f"not read, so nothing here speaks for them: {unread}")
+    if report.lost:
+        lost = ", ".join(map(str, report.lost[:_MAX_LOST_EXAMPLES]))
+        more = "" if len(report.lost) <= _MAX_LOST_EXAMPLES else ", ..."
+        notes.append(f"the grammar lost {len(report.lost)} member(s), so nothing here speaks for them: {lost}{more}")
     if report.failed_files:
         shown = ", ".join(report.failed_examples)
         more = "" if report.failed_files <= len(report.failed_examples) else ", ..."

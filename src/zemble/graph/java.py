@@ -7,15 +7,14 @@ left to :mod:`zemble.graph.resolve`, which sees the whole workspace.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
-from functools import cache
-from logging import getLogger
 
-from semble_grammars import LanguageNotFoundError, UnsupportedPlatformError, get_parser
-from tree_sitter import Node, Parser
+from tree_sitter import Node, Query, QueryCursor
 
 from zemble.graph.model import ANONYMOUS_MARKER, Edge, EdgeKind, Symbol, SymbolKind, is_test_path, make_symbol_id
 from zemble.languages.catalog import JAVA_BLOCK_KINDS, JAVA_COMPLEXITY
+from zemble.languages.java_source import java_parser
 from zemble.languages.metrics import (
     CallableMetrics,
     Called,
@@ -26,8 +25,6 @@ from zemble.languages.metrics import (
     own_receivers,
 )
 
-logger = getLogger(__name__)
-
 _TYPE_DECLARATIONS: dict[str, SymbolKind] = {
     "class_declaration": SymbolKind.CLASS,
     "interface_declaration": SymbolKind.INTERFACE,
@@ -35,6 +32,9 @@ _TYPE_DECLARATIONS: dict[str, SymbolKind] = {
     "record_declaration": SymbolKind.RECORD,
     "annotation_type_declaration": SymbolKind.ANNOTATION,
 }
+
+# A type's fields; an interface or annotation type spells its own as constants.
+_FIELD_DECLARATIONS = frozenset({"field_declaration", "constant_declaration"})
 
 _BODY_NODES = frozenset({"class_body", "interface_body", "enum_body", "annotation_type_body", "enum_body_declarations"})
 
@@ -48,6 +48,9 @@ _TYPE_HOLDER_NODES = frozenset(
 
 # Primitive and pseudo types that are never workspace symbols.
 _NON_TYPES = frozenset({"var", "void", "int", "long", "short", "byte", "char", "boolean", "float", "double"})
+
+# The `_` of a pattern that binds nothing, behind its type's name and that type's arguments.
+_UNNAMED = re.compile(rb"\s*(?:[<\[][^;{}]*?)?_(?![\w$])")
 
 # Receivers a call on the enclosing instance is written on; `super.f()` inside `f` calls the parent's method.
 _JAVA_SELF_NAMES = frozenset({"this"})
@@ -78,18 +81,6 @@ class FileExtraction:
     file_metrics: FileMetrics | None = None
 
 
-@cache
-def java_parser() -> Parser | None:
-    """Return the bundled tree-sitter Java parser, or None when it is unavailable."""
-    try:
-        return get_parser("java")
-    except (LanguageNotFoundError, UnsupportedPlatformError):
-        logger.warning("No bundled tree-sitter Java grammar on this platform; the graph cannot be built")
-    except Exception:
-        logger.error("Uncaught exception while loading the Java grammar", exc_info=True)
-    return None
-
-
 def extract_java_file(source: bytes, relative_path: str) -> FileExtraction:
     """Extract symbols and unresolved references from one Java source file.
 
@@ -106,6 +97,25 @@ def extract_java_file(source: bytes, relative_path: str) -> FileExtraction:
     extractor.run(tree.root_node)
     extractor.result.file_metrics = measure_file(tree, source, JAVA_COMPLEXITY, frozenset(extractor.doc_rows))
     return extractor.result
+
+
+#: What this extractor read past until 2026-12-23: an interface's constants, the types and names of patterns, and a
+#: record pattern the grammar takes for a call.
+_ONCE_READ_PAST = "[(constant_declaration) (type_pattern) (record_pattern) (switch_label (method_invocation))] @found"
+
+
+def read_anew(source: bytes) -> bool:
+    """Whether rows an older zemble stored for a source leave out something this extractor reads.
+
+    That is any source the grammar rejects by itself, and one holding a construct once read past.
+    """
+    parser = java_parser()
+    if parser is None:
+        return False
+    tree = parser.grammar.parse(source)
+    if tree.root_node.has_error:
+        return True
+    return bool(QueryCursor(Query(tree.language, _ONCE_READ_PAST), match_limit=1).captures(tree.root_node))
 
 
 class _Scope:
@@ -512,7 +522,7 @@ class _JavaExtractor:
         fields = dict(fields)
         members = list(self._body_members(body))
         for member in members:
-            if member.type == "field_declaration":
+            if member.type in _FIELD_DECLARATIONS:
                 fields.update(self._visit_field(member, owner))
         for member in members:
             self._visit_member(member, owner, prefix, fields)
@@ -768,6 +778,31 @@ class _JavaExtractor:
                 self._walk_statements(child, owner, scope, prefix)
         return True
 
+    def _on_pattern_binding(self, node: Node, owner: Symbol, scope: _Scope, prefix: str) -> bool:
+        """Record what `case Circle circle` or a record pattern's `Point center` binds, and its type reference."""
+        named = node.named_children
+        if len(named) < 2:
+            return False
+        self._emit_type_refs(named[0], owner.id)
+        scope.declare(self.text(named[-1]), self._erase(named[0]))
+        return True
+
+    def _on_record_pattern(self, node: Node, owner: Symbol, scope: _Scope, prefix: str) -> bool:
+        """Record the reference to the record a pattern takes apart, which the grammar spells as a plain name."""
+        name = node.named_children[0]
+        if name.type == "identifier":
+            self._add_edge(owner.id, self.text(name), EdgeKind.REFERENCES_TYPE, self._line(name))
+        return False
+
+    def _on_switch_label(self, node: Node, owner: Symbol, scope: _Scope, prefix: str) -> bool:
+        """Record the types of `case Circle _, Square _`, which the parser reads as names (`java_source`)."""
+        for child in node.named_children:
+            if child.type in ("identifier", "field_access") and _UNNAMED.match(self.source, child.end_byte):
+                self._add_edge(owner.id, self.text(child), EdgeKind.REFERENCES_TYPE, self._line(child))
+            else:
+                self._walk_statements(child, owner, scope, prefix)
+        return True
+
     def _on_type_position(self, node: Node, owner: Symbol, scope: _Scope, prefix: str) -> bool:
         """Emit type references for a cast or a bare type node and walk the value."""
         type_node = node.child_by_field_name("type")
@@ -981,6 +1016,10 @@ _STATEMENT_HANDLERS = {
     "resource": _JavaExtractor._on_typed_binding,
     "catch_formal_parameter": _JavaExtractor._on_typed_binding,
     "instanceof_expression": _JavaExtractor._on_instanceof,
+    "type_pattern": _JavaExtractor._on_pattern_binding,
+    "record_pattern_component": _JavaExtractor._on_pattern_binding,
+    "record_pattern": _JavaExtractor._on_record_pattern,
+    "switch_label": _JavaExtractor._on_switch_label,
     "cast_expression": _JavaExtractor._on_type_position,
     "method_invocation": _JavaExtractor._on_method_invocation,
     "object_creation_expression": _JavaExtractor._on_object_creation,
@@ -999,4 +1038,4 @@ _STATEMENT_HANDLERS = {
     "string_literal": _JavaExtractor._on_skip,
 }
 
-__all__ = ["FileExtraction", "FileImports", "extract_java_file", "java_parser"]
+__all__ = ["FileExtraction", "FileImports", "extract_java_file", "read_anew"]

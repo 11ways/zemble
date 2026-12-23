@@ -48,6 +48,34 @@ def test_type_declaration_journey(graph_fixture_root: Path) -> None:
     assert marker_kinds["value"] is SymbolKind.METHOD, "step 4: annotation elements are methods"
 
 
+def test_an_interfaces_constants_are_its_fields() -> None:
+    """A constant of an interface or annotation type is a field, and what its value declares and calls is read."""
+    source = b"""package app;
+interface Rights {
+    Rights NONE = new Rights() {
+        @Override
+        public boolean allows(User user) {
+            return user.isRoot();
+        }
+    };
+    Set<String> NAMES = Names.of("read");
+    boolean allows(User user);
+}
+@interface Limit { int MOST = Limits.most(); int value() default MOST; }
+"""
+    extraction = extract_java_file(source, "src/main/java/app/Rights.java")
+    by_name = {symbol.qualified_name: symbol for symbol in extraction.symbols}
+    fields = {name for name, symbol in by_name.items() if symbol.kind is SymbolKind.FIELD}
+    assert fields == {"app.Rights.NONE", "app.Rights.NAMES", "app.Limit.MOST"}, "step 1: each constant is a field"
+
+    allows = by_name["app.Rights$anon@3.allows"]
+    assert (allows.start_line, allows.end_line) == (4, 7), "step 2: the anonymous value's method is there"
+    calls = {(edge.src_id, edge.dst_name) for edge in extraction.edges if edge.kind is EdgeKind.CALLS}
+    assert (allows.id, "isRoot") in calls, "step 3: so its calls are callers"
+    assert (by_name["app.Rights.NAMES"].id, "of") in calls, "step 3: and a plain value's"
+    assert (by_name["app.Limit.MOST"].id, "most") in calls, "step 3: an annotation type's too"
+
+
 def test_nested_anonymous_and_local_type_journey(graph_fixture_root: Path) -> None:
     """Registry holds a nested type, an anonymous type and a local type at once."""
     registry = _extract(graph_fixture_root, f"{MAIN}/core/Registry.java")

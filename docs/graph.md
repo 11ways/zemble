@@ -186,6 +186,8 @@ These are real, not hypothetical:
 
 ## Languages
 
+Java is parsed through `zemble.languages.java_source`, which reads what the bundled grammar rejects
+(see "Java the grammar rejects" in [dedup.md](dedup.md)); its extractor is `zemble.graph.java`.
 Every grammar `semble_grammars` ships except Java has a `LanguageSpec` in
 `src/zemble/languages/catalog.py`: which node kinds declare a type, a namespace, a
 callable, a field or a constant, where their name, body, parameters and supertypes live

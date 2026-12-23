@@ -28,7 +28,8 @@ from zemble.dedup.languages import (
     node_text,
     profile_for,
 )
-from zemble.dedup.model import Unit
+from zemble.dedup.model import LostDeclaration, Unit
+from zemble.languages.java_source import DeclaredBody
 
 #: The node type a hole token carries in a holed stream; no grammar has a kind spelled like it.
 HOLE = "<hole>"
@@ -463,11 +464,12 @@ class ShapeRequest:
 
 @dataclass
 class FileUnits:
-    """Everything one file yields: clone units, shaped bodies, and idiom and vocabulary sites."""
+    """Everything one file yields: clone units, shaped bodies, idiom and vocabulary sites, and what its parse lost."""
 
     units: list[Unit] = field(default_factory=list)
     shaped: list[Unit] = field(default_factory=list)
     sites: list[Unit] = field(default_factory=list)
+    lost: list[LostDeclaration] = field(default_factory=list)
 
 
 def _site_unit(
@@ -731,6 +733,9 @@ class _UnitExtractor:
         self.request = request
         self.result = FileUnits()
         self.units = self.result.units
+        #: Every member body the tree holds, large enough for a unit or not: the line its declaration starts on and the
+        #: body's bytes. The line too, since a recovery also puts one member's header on another's body.
+        self.read: set[tuple[int, int, int]] = set()
 
     def run(self, root: Node) -> FileUnits:
         """Extract every unit of the file, starting at its own top-level members."""
@@ -738,7 +743,23 @@ class _UnitExtractor:
         if self.request.vocabulary and self.profile.shapes is not None:
             facts = self.profile.shapes.vocabulary(root, self.source, _key_arguments(self.request.copy_keys))
             self.result.sites.extend(_vocabulary_sites(facts, self.file_path))
+        if root.has_error and self.profile.declared_bodies is not None:
+            self.result.lost.extend(self._lost(self.profile.declared_bodies(self.source)))
         return self.result
+
+    def _lost(self, declared: list[DeclaredBody] | None) -> list[LostDeclaration]:
+        """The declared members the tree holds no body of, or the whole file when the source shows none either."""
+        if declared is None:
+            return [LostDeclaration(self.file_path, "", 1, self._line(len(self.source)))]
+        return [
+            LostDeclaration(self.file_path, body.name, line, self._line(body.body_end - 1))
+            for body in declared
+            if ((line := self._line(body.start)), body.body_start, body.body_end) not in self.read
+        ]
+
+    def _line(self, offset: int) -> int:
+        """The 1-based line of a byte."""
+        return self.source.count(b"\n", 0, offset) + 1
 
     def _visit_members(self, nodes: list[Node], qualified: str, container_visibility: Visibility) -> None:
         """Emit units for a run of members, wrapper nodes folded in.
@@ -776,6 +797,7 @@ class _UnitExtractor:
         body = self.profile.member_body(member, self.source)
         if body is None:
             return
+        self.read.add((member.start_point[0] + 1, body.start_byte, body.end_byte))
         segment = self.profile.member_name(member, self.source)
         name = f"{qualified}.{segment}" if qualified else segment
         names: list[str] = []

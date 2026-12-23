@@ -358,6 +358,30 @@ class CloneClass:
         }
 
 
+@dataclass(frozen=True, slots=True)
+class LostDeclaration:
+    """A member with a body that the grammar lost: no unit stands for it, so no clone report speaks for it."""
+
+    file_path: str
+    #: `Outer.Inner.member`, or "" for a file whose members cannot be told apart either.
+    name: str
+    start_line: int
+    end_line: int
+
+    def __str__(self) -> str:
+        """Name the member where it stands."""
+        return f"{self.name or 'the whole file'} ({self.file_path}:{self.start_line})"
+
+    def to_dict(self) -> dict[str, Any]:
+        """Render the member for the wire, spelled as a class member is."""
+        return {
+            "file_path": self.file_path,
+            "start_line": self.start_line,
+            "end_line": self.end_line,
+            "name": self.name,
+        }
+
+
 @dataclass
 class DupeReport:
     """Everything one duplication run found, plus what it cost."""
@@ -386,6 +410,8 @@ class DupeReport:
     #: Why each file the focus names was not read (ignored, too large, no code, gone, its extraction failed): no class
     #: speaks for them. Every other named file was read; a focus on a folder names no file in it.
     unread_focus: dict[str, str] = field(default_factory=dict)
+    #: Members of the scanned files that the grammar lost, focus or not: a copy there is found by nobody either.
+    lost: list[LostDeclaration] = field(default_factory=list)
     #: Classes a justified `.zemble/dupes.ignore` entry took out of the report.
     suppressed: list[CloneClass] = field(default_factory=list)
     #: Ignore-file violations: entries without a justification, and entries matching nothing.
@@ -431,6 +457,7 @@ class DupeReport:
             "focus": list(self.focus),
             "unread_focus": list(self.unread_focus),
             "unread_reasons": dict(self.unread_focus),
+            "lost_declarations": [lost.to_dict() for lost in self.lost],
             "notes": list(self.notes),
             "suppressed": len(self.suppressed),
             "ignore_problems": list(self.ignore_problems),

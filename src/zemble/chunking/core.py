@@ -7,6 +7,8 @@ from logging import getLogger
 from semble_grammars import LanguageNotFoundError, UnsupportedPlatformError, get_parser
 from tree_sitter import Node, Parser
 
+from zemble.languages.java_source import JavaParser, java_parser
+
 logger = getLogger(__name__)
 
 _RECURSION_DEPTH = 500
@@ -28,8 +30,10 @@ class ChunkBoundary:
 
 
 @cache
-def _cached_get_parser(language: str) -> Parser | None:
+def _cached_get_parser(language: str) -> Parser | JavaParser | None:
     """Gets a parser from tree_sitter, resolving a borrowed grammar where one is declared."""
+    if language == "java":
+        return java_parser()
     try:
         return get_parser(_GRAMMAR_ALIASES.get(language, language))
     except LanguageNotFoundError:

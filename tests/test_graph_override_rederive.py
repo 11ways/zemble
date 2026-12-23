@@ -1,4 +1,4 @@
-"""A graph an older zemble built keeps one derived override per method; its first write re-derives them once."""
+"""What the first write of new code repairs, once, in a graph an older zemble built."""
 
 from __future__ import annotations
 
@@ -167,3 +167,90 @@ def test_an_older_graph_gets_every_branchs_override_back_once_without_a_re_extra
         connection.close()
     build_graph(str(base), changed_paths=[])
     assert ("app.pipeline.Resulting", "tree-sitter") not in _overrides(base)["app.pipeline.DefaultGenerationHandle"]
+
+
+#: Constants of an interface, which an older extractor read past with everything in them.
+RIGHTS = """package app.%s;
+
+interface Rights {
+    Rights NONE = new Rights() {
+        public boolean allows() { return Checks.never(); }
+    };
+    boolean allows();
+}
+"""
+
+
+def _methods(root: Path) -> set[str]:
+    connection = connect(str(root))
+    try:
+        rows = connection.execute("SELECT qualified_name FROM symbols WHERE name = 'allows'").fetchall()
+    finally:
+        connection.close()
+    return {row[0] for row in rows}
+
+
+def _without_constants(db: Path) -> None:
+    """Leave the rows an older extractor wrote: no constant, nothing inside one, no record of the repair."""
+    connection = sqlite3.connect(db)
+    try:
+        dropped = connection.execute("DELETE FROM symbols WHERE name = 'NONE' OR qualified_name LIKE '%$anon@%'")
+        assert dropped.rowcount == 3, "the constant, its class and that class's method were stored"
+        connection.execute("DELETE FROM meta WHERE key = 'java_read_whole'")
+        connection.commit()
+    finally:
+        connection.close()
+
+
+def test_an_older_graph_reads_again_only_the_java_it_left_something_out_of(workspace: tuple[Path, Path]) -> None:
+    """The rows come back with the first write, whatever it was asked for, in the base and in a lane each for itself."""
+    base, lane = workspace
+    rights = "src/main/java/app/{0}/Rights.java"
+    for checkout, package in ((base / "extra", "extra"), (lane / "core", "lane")):
+        file = checkout / rights.format(package)
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(RIGHTS % package, encoding="utf-8")
+    build_graph(str(base))
+    build_graph(str(lane))
+    written = {"app.extra.Rights.allows", "app.extra.Rights$anon@4.allows"}
+    in_lane = {name.replace("extra", "lane") for name in written}
+    assert _methods(base) == written and in_lane <= _methods(lane), "setup: both constants are read"
+    for root in (base, lane):
+        db = graph_db_path(str(root))
+        assert db is not None, f"setup: {root.name} has a graph"
+        _without_constants(db)
+    assert _methods(base) == {"app.extra.Rights.allows"}, "setup: as an older zemble left it"
+    assert "app.lane.Rights$anon@4.allows" not in _methods(lane), "setup: the lane's too"
+
+    # 1. A build asked for one other file reads the interface again, and no other file it has.
+    built = build_graph(str(base), changed_paths=[base / "extra" / DUAL])
+    assert built.extracted_files == 1, "step 1: that one file"
+    assert _methods(base) == written, "step 1: with what its constant holds"
+    assert build_graph(str(base)).extracted_files == 0, "step 1: once"
+
+    # 2. The lane repairs its own rows.
+    build_graph(str(lane))
+    assert in_lane <= _methods(lane), "step 2: the lane's constant is back"
+    assert build_graph(str(lane)).extracted_files == 0, "step 2: once"
+
+
+def test_a_method_misread_as_a_constructor_leaves_no_doubt_behind(tmp_path: Path) -> None:
+    """What a broken parse takes for a constructor answers `super()`, and stops to once the method is read as one."""
+    element = "package app;\n\nclass Element {\n    Element() { }\n    %s\n}\n"
+    _repo(tmp_path, {"Element.java": element % "watched() { }"})
+    (tmp_path / "Card.java").write_text("package app;\n\nclass Card extends Element {\n    Card() { super(); }\n}\n")
+    build_graph(str(tmp_path))
+    assert _super_call(tmp_path) == ("ambiguous", None), "setup: two constructors without parameters"
+    (tmp_path / "Element.java").write_text(element % "void watched() { }", encoding="utf-8")
+    build_graph(str(tmp_path), changed_paths=[tmp_path / "Element.java"])
+    assert _super_call(tmp_path) == ("exact", "app.Element.Element()")
+
+
+def _super_call(root: Path) -> tuple[str, str | None]:
+    """How the one `super()` of the graph resolves."""
+    connection = connect(str(root))
+    try:
+        ((resolution, target),) = connection.execute("SELECT resolution, dst_id FROM edges WHERE dst_name = 'super'")
+    finally:
+        connection.close()
+    return resolution, target and target.split("#", 1)[1]

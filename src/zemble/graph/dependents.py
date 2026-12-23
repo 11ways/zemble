@@ -208,6 +208,9 @@ def _index(declared: Iterable[tuple[str, str, str, str, Sequence[str]]]) -> Decl
         shape = _shape(kind, param_types)
         index.setdefault(name, {})[symbol_id] = shape
         index.setdefault(qualified_name, {})[symbol_id] = shape
+        if kind == SymbolKind.CONSTRUCTOR.value:
+            # A broken parse reads a method as a constructor by its own name; a call reaches it by its type's.
+            index.setdefault(qualified_name.rpartition(".")[0].rpartition(".")[2], {})[symbol_id] = shape
     return index
 
 

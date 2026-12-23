@@ -46,7 +46,7 @@ from zemble.graph.facts import (
 )
 from zemble.graph.generic import extract_generic_file, language_parser
 from zemble.graph.hwk import extract_hwk_file
-from zemble.graph.java import FileExtraction, extract_java_file
+from zemble.graph.java import FileExtraction, extract_java_file, read_anew
 from zemble.graph.lookup import (
     HIERARCHY_KINDS,
     SqliteLookup,
@@ -1073,6 +1073,8 @@ def _prune_refs(connection: sqlite3.Connection) -> None:
 _DECL_KEYS_META = "decl_keys_built"
 #: Meta key saying this store's derived overrides were re-derived per supertype branch (`_rederive_overrides`).
 _OVERRIDES_META = "overrides_per_branch"
+#: Meta key saying every Java file this store holds was read whole (`_java_read_in_part`).
+_JAVA_READ_WHOLE_META = "java_read_whole"
 #: Methods re-derived per lookup generation, so the lookup's cache stays bounded on a large graph.
 _REDERIVE_BATCH = 2000
 
@@ -1150,6 +1152,32 @@ def _rederive_overrides(connection: sqlite3.Connection) -> None:
             dropped,
             len(derived),
         )
+
+
+def _java_read_in_part(connection: sqlite3.Connection, jobs: Iterable[tuple[str, str]]) -> set[str]:
+    """The Java files whose rows an older zemble left something out of (`read_anew`), asked once per store.
+
+    AIDEV-NOTE: no new format. The rows are spelled as before, so readers and lanes go on with them until this build
+    commits; a format that differs stops every reader, makes each lane copy its whole base and extracts every file
+    again (27,000 on the zenit workspace, for the 878 this finds in a minute). A lane's overlay asks for its own rows;
+    its base's are its base's to read again.
+    """
+    if connection.execute("SELECT 1 FROM main.meta WHERE key = ?", (_JAVA_READ_WHOLE_META,)).fetchone() is not None:
+        return set()
+    own = {row[0] for row in connection.execute("SELECT path FROM main.files WHERE path LIKE '%.java'")}
+    found: set[str] = set()
+    for absolute, relative in jobs:
+        if relative not in own:
+            continue
+        try:
+            source = Path(absolute).read_bytes()
+        except OSError:
+            continue  # gone since the walk, which the next build sees
+        if read_anew(source):
+            found.add(relative)
+    if own:
+        logger.info("graph: %d of %d Java file(s) are read again for what older rows left out", len(found), len(own))
+    return found
 
 
 def graph_present(path: str) -> bool:
@@ -2032,7 +2060,8 @@ def _run_build(
     owed = owed if owed is not None else Owed()
     _rederive_overrides(connection)
     known = _stored_stamps(connection)
-    changed = [job for job in scan.jobs if force or known.get(job[1]) != scan.stamps[job[1]]]
+    partial_rows = set() if force else _java_read_in_part(connection, scan.jobs)
+    changed = [job for job in scan.jobs if force or job[1] in partial_rows or known.get(job[1]) != scan.stamps[job[1]]]
     removed = sorted(set(known) - set(scan.stamps))
     stats.extracted_files = len(changed)
     stats.unchanged_files = len(scan.jobs) - len(changed)
@@ -2422,6 +2451,7 @@ def _write_meta(connection: sqlite3.Connection, root: Path) -> None:
         ("format_version", str(GRAPH_FORMAT_VERSION)),
         ("root", str(root)),
         ("language", ",".join(GRAPH_LANGUAGES)),
+        (_JAVA_READ_WHOLE_META, "1"),
     ]
     stamped = connection.execute("SELECT 1 FROM main.meta WHERE key = 'built_at'").fetchone() is not None
     if connection.total_changes or not stamped:

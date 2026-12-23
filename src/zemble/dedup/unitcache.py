@@ -31,7 +31,8 @@ from importlib import metadata
 from pathlib import Path
 from typing import TypeVar
 
-from zemble.dedup.model import Unit
+from zemble.dedup.model import LostDeclaration, Unit
+from zemble.dedup.units import FileUnits
 from zemble.embedding.cache import today
 from zemble.openfiles import held_open
 
@@ -58,6 +59,7 @@ CREATE TABLE IF NOT EXISTS files (
     failed INTEGER NOT NULL,
     hashes BLOB NOT NULL,
     bodies BLOB NOT NULL,
+    lost BLOB,
     PRIMARY KEY (path, signature)
 );
 CREATE TABLE IF NOT EXISTS signatures (signature TEXT PRIMARY KEY, day INTEGER NOT NULL);
@@ -74,6 +76,8 @@ class FileRow:
     #: `HASH_BYTES` per unit, in extraction order: exact digest then alpha-renamed digest.
     hashes: bytes = b""
     bodies: tuple[Unit, ...] = ()
+    #: The members the file's parse lost, nearly always none.
+    lost: tuple[LostDeclaration, ...] = ()
 
     @property
     def unit_count(self) -> int:
@@ -81,10 +85,11 @@ class FileRow:
         return len(self.hashes) // HASH_BYTES
 
     @classmethod
-    def of(cls, path: str, digest: str, units: Sequence[Unit] | None) -> FileRow:
-        """Build the row of one extracted file; None units mean the extraction failed."""
-        if units is None:
+    def of(cls, path: str, digest: str, extracted: FileUnits | None) -> FileRow:
+        """Build the row of one extracted file; None means the extraction failed."""
+        if extracted is None:
             return cls(path=path, digest=digest, failed=True)
+        units = extracted.units
         hashes = b"".join(bytes.fromhex(unit.exact_hash) + bytes.fromhex(unit.renamed_hash) for unit in units)
         return cls(
             path=path,
@@ -92,6 +97,7 @@ class FileRow:
             failed=False,
             hashes=hashes,
             bodies=tuple(unit for unit in units if unit.is_body),
+            lost=tuple(extracted.lost),
         )
 
 
@@ -344,9 +350,16 @@ def _matching_rows(
 ) -> dict[str, FileRow]:
     """Read one signature's rows of the wanted paths whose stored digest is the wanted one (failed ones left out)."""
     return {
-        path: FileRow(path=path, digest=digest, failed=bool(failed), hashes=hashes, bodies=tuple(pickle.loads(bodies)))
-        for path, digest, failed, hashes, bodies in _matching(
-            connection, signature, wanted, ", failed, hashes, bodies", extracted_only
+        path: FileRow(
+            path=path,
+            digest=digest,
+            failed=bool(failed),
+            hashes=hashes,
+            bodies=tuple(pickle.loads(bodies)),
+            lost=pickle.loads(lost) if lost is not None else (),
+        )
+        for path, digest, failed, hashes, bodies, lost in _matching(
+            connection, signature, wanted, ", failed, hashes, bodies, lost", extracted_only
         )
     }
 
@@ -361,13 +374,23 @@ def _matching_digests(
 def _write_rows(connection: sqlite3.Connection, signature: str, rows: Sequence[FileRow]) -> None:
     """Write rows of one signature, replacing each path's previous one."""
     payload = [
-        (row.path, signature, row.digest, int(row.failed), row.hashes, pickle.dumps(list(row.bodies))) for row in rows
+        (
+            row.path,
+            signature,
+            row.digest,
+            int(row.failed),
+            row.hashes,
+            pickle.dumps(list(row.bodies)),
+            pickle.dumps(row.lost) if row.lost else None,
+        )
+        for row in rows
     ]
     if not payload:
         return
     with connection:
         connection.executemany(
-            "INSERT OR REPLACE INTO files (path, signature, digest, failed, hashes, bodies) VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT OR REPLACE INTO files (path, signature, digest, failed, hashes, bodies, lost) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
             payload,
         )
 

@@ -13,6 +13,7 @@ from fnmatch import fnmatchcase
 
 from tree_sitter import Node, Parser
 
+from zemble.languages.java_source import DeclaredBody, JavaParser
 from zemble.languages.visibility import Visibility
 
 
@@ -217,8 +218,8 @@ class LanguageProfile:
     name: str
     #: File extensions this profile owns, lowercase and dotted.
     extensions: tuple[str, ...]
-    #: Returns the tree-sitter parser, or None when the grammar is missing on this platform.
-    parser: Callable[[], Parser | None]
+    #: Returns the parser, or None when the grammar is missing on this platform.
+    parser: Callable[[], Parser | JavaParser | None]
     #: Node kind -> unit kind, for every declaration that owns a body worth comparing.
     member_kinds: Mapping[str, str]
     #: Node kinds whose statement children form a window.
@@ -257,6 +258,9 @@ class LanguageProfile:
     descend: Callable[[Node, bytes], bool] | None = None
     #: The sub-body and vocabulary hooks, or None when this language has no idiom or vocabulary sites.
     shapes: ShapeHooks | None = None
+    #: Every member with a body as the source itself shows it, which names the ones a broken parse lost; its own None
+    #: means the source cannot be read either. A language without it has no way to tell.
+    declared_bodies: Callable[[bytes], list[DeclaredBody] | None] | None = None
 
     def member_kind(self, node: Node, source: bytes) -> str | None:
         """The unit kind one node declares, or None when it declares no comparable body."""
